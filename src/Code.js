@@ -334,6 +334,39 @@ function runCompose(body, session, settings, now) {
   return dispatchCompose(draft, mac, settings, config, Number(confirmation[1]));
 }
 
+const BRIDGE_PREVIEW_ACTIONS = ['bridge_preview_send', 'bridge_preview_replies'];
+const BRIDGE_FIXTURE_DATE = '2026-11-28T12:00:00.000Z';
+
+function bridgePreview(body) {
+  const denied = { ok: false };
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty('BRIDGE_MODE') !== 'fixture') return denied;
+  const token = props.getProperty('API_TOKEN');
+  const provided = body.token;
+  if (typeof token !== 'string' || typeof provided !== 'string' ||
+      token.length < 32 || token.length > 512 || provided.length < 32 || provided.length > 512 ||
+      !equalSignature(sessionSignature('bridge-fixture/v1', token), sessionSignature('bridge-fixture/v1', provided))) return denied;
+  if (typeof body.id !== 'string' || !/^[a-z\d-]{1,64}$/i.test(body.id) ||
+      !Number.isSafeInteger(body.round) || body.round < 1 || body.round > 1000) {
+    return { ok: false, error: 'invalid_request' };
+  }
+  // Stateless and deterministic. No Gmail, Drive, or Spreadsheet access.
+  const locator = body.id + ':' + body.round;
+  if (body.action === 'bridge_preview_send') {
+    if (typeof body.message !== 'string' || !body.message.trim() || body.message.length > 4000) {
+      return { ok: false, error: 'invalid_request' };
+    }
+    return { ok: true, mode: 'fixture', sent: false, ref: 'fixture-send:' + locator };
+  }
+  return { ok: true, mode: 'fixture', replies: [{
+    id: 'fixture-reply:' + locator,
+    subject: '[ai-gas:' + body.id + '] 架空の返信',
+    receivedAt: BRIDGE_FIXTURE_DATE,
+    message: 'これは連携確認用の架空データです。',
+    attachments: [],
+  }] };
+}
+
 function doPost(event) {
   try {
     const text = event?.postData?.contents;
@@ -342,6 +375,7 @@ function doPost(event) {
         !['text/plain', 'application/json'].includes(mime)) return authOutput({ ok: false });
 
     const body = JSON.parse(text);
+    if (BRIDGE_PREVIEW_ACTIONS.includes(body?.action)) return authOutput(bridgePreview(body));
     if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose'].includes(body?.action)) {
       return authOutput({ ok: false });
     }
