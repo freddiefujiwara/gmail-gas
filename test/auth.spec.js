@@ -348,3 +348,35 @@ describe('explicitly enabled mail dispatch', () => {
     expect(s.send).not.toHaveBeenCalled();
   });
 });
+
+describe('ai-gas bridge fixtures', () => {
+  const token = 'fixture-bridge-token-not-real-123456789';
+  const input = { action: 'bridge_preview_send', id: 'test-number', round: 2, message: 'fictional outgoing', token };
+  it('fails closed without fixture mode or the internal token, and cannot use a web session', () => {
+    const app = fixture();
+    app.properties.API_TOKEN = token;
+    expect(app.post(input)).toEqual(denied);
+    app.properties.BRIDGE_MODE = 'fixture';
+    const { sessionToken } = app.login(idToken({}));
+    for (const attempt of [undefined, 'x'.repeat(40), sessionToken]) {
+      expect(app.post({ ...input, token: attempt })).toEqual(denied);
+    }
+  });
+  it('returns an explicit no-send acknowledgment and stable, tagged fixture replies', () => {
+    const app = fixture();
+    app.properties.API_TOKEN = token;
+    app.properties.BRIDGE_MODE = 'fixture';
+    expect(app.post(input)).toEqual({
+      ok: true, mode: 'fixture', sent: false, ref: 'fixture-send:test-number:2',
+    });
+    const req = { ...input, action: 'bridge_preview_replies' };
+    const reply = app.post(req);
+    expect(reply).toMatchObject({ ok: true, mode: 'fixture', replies: [{ id: 'fixture-reply:test-number:2',
+      subject: '[ai-gas:test-number] 架空の返信', attachments: [] }] });
+    expect(app.post(req)).toEqual(reply);
+    expect(JSON.stringify(reply)).not.toContain(token);
+    expect(JSON.stringify(reply)).not.toContain(input.message);
+    expect(app.post({ ...input, id: 'id] header' })).toEqual({ ok: false, error: 'invalid_request' });
+    expect(app.post({ ...input, round: 0 })).toEqual({ ok: false, error: 'invalid_request' });
+  });
+});
