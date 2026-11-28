@@ -51,7 +51,10 @@ function fixture() {
     PropertiesService: { getScriptProperties: () => ({ getProperty: key => properties[key] ?? null }) },
     CacheService: { getScriptCache: () => ({ get: key => cache.get(key) ?? null, put: (key, value) => cache.set(key, value) }) },
     UrlFetchApp: { fetch },
-    ContentService: { MimeType: { JSON: 'JSON' }, createTextOutput: text => ({ setMimeType: () => JSON.parse(text) }) },
+    ContentService: {
+      MimeType: { JSON: 'JSON', RSS: 'RSS' },
+      createTextOutput: text => ({ setMimeType: mime => mime === 'JSON' ? JSON.parse(text) : { mime, text } }),
+    },
     Utilities: {
       Charset: { UTF_8: 'UTF-8' },
       newBlob: bytes => ({ getDataAsString: () => Buffer.from(bytes).toString('utf8') }),
@@ -66,7 +69,7 @@ function fixture() {
     postData: { type, contents: typeof body === 'string' ? body : JSON.stringify(body) },
   });
   return {
-    properties, fetch, post, get: context.doGet, at: value => { time = value; },
+    properties, fetch, post, get: context.doGet, rss: context.rssSnapshot, at: value => { time = value; },
     login: idToken => post({ action: 'exchange_session', idToken }),
     validate: sessionToken => post({ action: 'validate_session', sessionToken }),
   };
@@ -140,5 +143,64 @@ describe('built Apps Script auth', () => {
     expect(app.post({ action: 'send', to: work })).toEqual(denied);
     expect(app.post({ action: 'exchange_session', idToken: idToken({}) }, 'application/x-www-form-urlencoded')).toEqual(denied);
     expect(app.fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('synthetic Gmail RSS preview', () => {
+  const rssToken = 'fixture-rss-token-not-a-deployment-token-001';
+  const request = token => ({ parameters: { o: ['rss'], token: [token] } });
+
+  it('keeps both entrypoints closed by default, even with the right credentials', () => {
+    const app = fixture();
+    app.properties.RSS_TOKEN = rssToken;
+    const { sessionToken } = app.login(idToken({}));
+    expect(app.get(request(rssToken))).toEqual(denied);
+    expect(app.post({ action: 'read_rss_preview', sessionToken })).toEqual(denied);
+  });
+
+  it('does not accept missing, wrong or duplicated RSS parameters, or a web session in the URL', () => {
+    const app = fixture();
+    app.properties.RSS_MODE = 'fixture';
+    const { sessionToken } = app.login(idToken({}));
+    expect(app.get(request(rssToken))).toEqual(denied);
+    app.properties.RSS_TOKEN = rssToken;
+    expect(app.get(request(sessionToken))).toEqual(denied);
+    expect(app.get(request('x'.repeat(50)))).toEqual(denied);
+    expect(app.get({ parameters: { o: ['rss'], token: [rssToken, rssToken] } })).toEqual(denied);
+    expect(app.get({ parameters: { o: ['rss', 'rss'], token: [rssToken] } })).toEqual(denied);
+  });
+
+  it('only supplies fixtures to the appropriate credential with deterministic GUIDs', () => {
+    const app = fixture();
+    app.properties.RSS_MODE = 'fixture';
+    app.properties.RSS_TOKEN = rssToken;
+    expect(app.post({ action: 'read_rss_preview', token: rssToken })).toEqual(denied);
+    const first = app.get(request(rssToken));
+    const second = app.get(request(rssToken));
+    expect(first.mime).toBe('RSS');
+    expect(second).toEqual(first);
+    expect(first.text.match(/<guid isPermaLink="false">gmail:preview-[12]<\/guid>/g)).toHaveLength(2);
+    expect(first.text).not.toContain(rssToken);
+    const { sessionToken } = app.login(idToken({}));
+    expect(app.post({ action: 'read_rss_preview', sessionToken })).toEqual({ ok: true, rss: first.text });
+    app.at(now + ttl);
+    expect(app.post({ action: 'read_rss_preview', sessionToken })).toEqual(denied);
+  });
+
+  it('deduplicates, escapes HTML and XML, bounds entries, and keeps newest-first order', () => {
+    const app = fixture();
+    const messages = Array.from({ length: 28 }, (_, index) => ({
+      id: 'message-' + index,
+      date: new Date(now + index * 60_000).toISOString(),
+      from: 'Test <a@example.test>',
+      subject: 'Subject & song',
+      body: '<img src=x>' + '📨'.repeat(550),
+    }));
+    const xml = app.rss([messages[20], ...messages, null]);
+    const ids = [...xml.matchAll(/<guid isPermaLink="false">gmail:([^<]+)<\/guid>/g)].map(m => m[1]);
+    expect(ids).toEqual(messages.slice(8).reverse().map(m => m.id));
+    expect(xml).toContain('&amp;lt;img');
+    expect(xml).not.toContain('<img');
+    expect(xml).toContain('📨…</description>');
   });
 });
