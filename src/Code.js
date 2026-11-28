@@ -211,6 +211,53 @@ function doGet(event) {
   return authOutput({ ok: false });
 }
 
+const COMPOSE_CONFIRM_WINDOW_MS = 5 * 60 * 1000;
+
+function composePreviewEnabled() {
+  return PropertiesService.getScriptProperties().getProperty('COMPOSE_MODE') === 'preview';
+}
+
+function composeDraft(body) {
+  if (typeof body.to !== 'string' || typeof body.subject !== 'string' ||
+      typeof body.message !== 'string') return null;
+  const to = body.to.trim();
+  const subject = body.subject.trim();
+  const message = body.message;
+  const address = /^([A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*)@([A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+)$/i.exec(to);
+  if (!address || address[1].length > 64 || to.length > 254 ||
+      address[2].split('.').some(part => part.length > 63) ||
+      !subject || subject.length > 160 || /[\x00-\x1f\x7f]/.test(body.subject) ||
+      !message.trim() || message.length > 4000 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(message)) return null;
+  return { to, subject, message };
+}
+
+function composeSignature(deadline, sessionToken, draft, secret) {
+  const data = JSON.stringify([deadline, sessionToken, draft.to, draft.subject, draft.message]);
+  const mac = Utilities.computeHmacSha256Signature('gmail-gas/compose-preview/v1:' + data, secret);
+  return Utilities.base64EncodeWebSafe(mac).replace(/=+$/, '');
+}
+
+function runComposePreview(body, session, settings, now) {
+  if (body.action === 'compose_status') {
+    return composePreviewEnabled() ? { ok: true, mode: 'preview' } : { ok: false };
+  }
+  if (!composePreviewEnabled()) return { ok: false };
+  const draft = composeDraft(body);
+  if (!draft) return { ok: false, error: 'invalid_draft' };
+  if (body.action === 'prepare_compose') {
+    const deadline = Math.min(now + COMPOSE_CONFIRM_WINDOW_MS, Date.parse(session.expiresAt));
+    const mac = composeSignature(deadline, body.sessionToken, draft, settings.secret);
+    return { ok: true, mode: 'preview', confirmation: deadline + '.' + mac };
+  }
+  const confirmation = typeof body.confirmation === 'string' &&
+    /^(\d{13})\.([\w-]{43})$/.exec(body.confirmation);
+  if (!confirmation || Number(confirmation[1]) <= now) return { ok: false, error: 'confirmation_required' };
+  const mac = composeSignature(Number(confirmation[1]), body.sessionToken, draft, settings.secret);
+  if (!equalSignature(mac, confirmation[2])) return { ok: false, error: 'confirmation_required' };
+  // Preview only: never invoke Gmail or save any part of the draft.
+  return { ok: true, mode: 'preview', sent: false };
+}
+
 function doPost(event) {
   try {
     const text = event?.postData?.contents;
@@ -219,7 +266,7 @@ function doPost(event) {
         !['text/plain', 'application/json'].includes(mime)) return authOutput({ ok: false });
 
     const body = JSON.parse(text);
-    if (!['exchange_session', 'validate_session'].includes(body?.action)) {
+    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose'].includes(body?.action)) {
       return authOutput({ ok: false });
     }
     const settings = authSettings();
@@ -234,6 +281,7 @@ function doPost(event) {
       if (session && body.action === 'validate_session') {
         return authOutput({ ok: true, expiresAt: session.expiresAt });
       }
+      if (session) return authOutput(runComposePreview(body, session, settings, now));
     }
   } catch {
     // Do not log credentials, token payloads, or upstream response details.
