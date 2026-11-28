@@ -1,0 +1,144 @@
+import { describe, expect, it, vi } from 'vitest';
+import { readFileSync, mkdtempSync, mkdirSync, copyFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createContext, runInContext } from 'node:vm';
+import { createHmac, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { build } from '../build.js';
+
+const now = 1795900000000;
+const ttl = 30 * 24 * 60 * 60 * 1000;
+const client = 'test-client';
+const gmail = 'owner-fixture@gmail.com';
+const work = 'owner@example.org';
+const secret = 'fixture-only-secret-not-for-deployment-14';
+const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'fixture-key', use: 'sig', alg: 'RS256' };
+const enc = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+const gst = () => ({
+  aud: client, iss: 'https://accounts.google.com', sub: 'fixture-sub', email: gmail,
+  email_verified: true, iat: now / 1000 - 60, exp: now / 1000 + 60,
+});
+
+function idToken(overrides, header = {}) {
+  const payload = enc({ alg: 'RS256', kid: jwk.kid, ...header }) + '.' + enc({ ...gst(), ...overrides });
+  return payload + '.' + sign('RSA-SHA256', Buffer.from(payload), privateKey).toString('base64url');
+}
+
+const dir = mkdtempSync(join(tmpdir(), 'gmail-auth-'));
+let artifacts;
+try {
+  mkdirSync(join(dir, 'src'));
+  copyFileSync('src/Code.js', join(dir, 'src', 'Code.js'));
+  copyFileSync('appsscript.json', join(dir, 'appsscript.json'));
+  build({ rootDir: dir });
+  artifacts = ['GoogleJwt.gs', 'Code.gs'].map(file => readFileSync(join(dir, 'dist', file), 'utf8'));
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}
+
+function fixture() {
+  let time = now;
+  const properties = { GOOGLE_CLIENT_ID: client, ALLOWED_EMAILS: gmail + ', ' + work, SESSION_SECRET: secret };
+  const fetch = vi.fn(() => ({
+    getResponseCode: () => 200,
+    getContentText: () => JSON.stringify({ keys: [jwk] }),
+    getHeaders: () => ({ 'Cache-Control': 'public, max-age=1000' }),
+  }));
+  const cache = new Map();
+  const context = createContext({
+    Date: class extends Date { static now() { return time; } },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: key => properties[key] ?? null }) },
+    CacheService: { getScriptCache: () => ({ get: key => cache.get(key) ?? null, put: (key, value) => cache.set(key, value) }) },
+    UrlFetchApp: { fetch },
+    ContentService: { MimeType: { JSON: 'JSON' }, createTextOutput: text => ({ setMimeType: () => JSON.parse(text) }) },
+    Utilities: {
+      Charset: { UTF_8: 'UTF-8' },
+      newBlob: bytes => ({ getDataAsString: () => Buffer.from(bytes).toString('utf8') }),
+      base64DecodeWebSafe: value => Array.from(Buffer.from(value, 'base64url')),
+      base64EncodeWebSafe: value => Buffer.from(value).toString('base64url'),
+      computeHmacSha256Signature: (value, key) => [...createHmac('sha256', key).update(value).digest()],
+      getUuid: randomUUID,
+    },
+  });
+  for (const code of artifacts) runInContext(code, context);
+  const post = (body, type = 'text/plain;charset=UTF-8') => context.doPost({
+    postData: { type, contents: typeof body === 'string' ? body : JSON.stringify(body) },
+  });
+  return {
+    properties, fetch, post, get: context.doGet, at: value => { time = value; },
+    login: idToken => post({ action: 'exchange_session', idToken }),
+    validate: sessionToken => post({ action: 'validate_session', sessionToken }),
+  };
+}
+
+const denied = { ok: false };
+
+describe('built Apps Script auth', () => {
+  it('accepts signed Gmail and Workspace identities and caches the Google public keys', () => {
+    const app = fixture();
+    for (const overrides of [{}, { email: work.toUpperCase(), hd: 'example.org' }]) {
+      const result = app.login(idToken(overrides));
+      expect(result).toMatchObject({ ok: true, expiresAt: new Date(now + ttl).toISOString() });
+      expect(app.validate(result.sessionToken)).toEqual({ ok: true, expiresAt: result.expiresAt });
+    }
+    expect(app.fetch).toHaveBeenCalledTimes(1);
+    expect(app.fetch).toHaveBeenCalledWith('https://www.googleapis.com/oauth2/v3/certs', {
+      muteHttpExceptions: true, followRedirects: false,
+    });
+  });
+
+  it.each([
+    { email: 'other-fixture@gmail.com' }, { email: work }, { email: work, hd: 'other.example' },
+    { aud: 'wrong-client' }, { azp: 'wrong-client' }, { email_verified: false }, { iss: 'invalid' },
+    { exp: now / 1000 }, { iat: now / 1000 + 61 }, { sub: '' },
+  ])('rejects ineligible claims before fetching keys: %j', overrides => {
+    const app = fixture();
+    expect(app.login(idToken(overrides))).toEqual(denied);
+    expect(app.fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects a bad signature, unknown key, unsupported algorithm, and a failed key fetch', () => {
+    const app = fixture();
+    const token = idToken({});
+    const [head, body, signature] = token.split('.');
+    expect(app.login([head, body, (signature[0] === 'a' ? 'b' : 'a') + signature.slice(1)].join('.'))).toEqual(denied);
+    expect(app.login(idToken({}, { kid: 'unknown' }))).toEqual(denied);
+    expect(app.login(idToken({}, { alg: 'HS256' }))).toEqual(denied);
+    const unavailable = fixture();
+    unavailable.fetch.mockImplementation(() => { throw new Error('offline'); });
+    expect(unavailable.login(token)).toEqual(denied);
+  });
+
+  it('revokes sessions at expiry, on allowlist removal, or on secret rotation', () => {
+    const app = fixture();
+    const { sessionToken } = app.login(idToken({}));
+    expect(app.validate(sessionToken + 'a')).toEqual(denied);
+    app.at(now + ttl - 1);
+    expect(app.validate(sessionToken).ok).toBe(true);
+    app.at(now + ttl);
+    expect(app.validate(sessionToken)).toEqual(denied);
+    app.at(now);
+    app.properties.ALLOWED_EMAILS = work;
+    expect(app.validate(sessionToken)).toEqual(denied);
+    app.properties.ALLOWED_EMAILS = gmail;
+    app.properties.SESSION_SECRET += '-rotated';
+    expect(app.validate(sessionToken)).toEqual(denied);
+  });
+
+  it.each(['GOOGLE_CLIENT_ID', 'ALLOWED_EMAILS', 'SESSION_SECRET'])('fails closed without %s', key => {
+    const app = fixture();
+    delete app.properties[key];
+    expect(app.login(idToken({}))).toEqual(denied);
+    expect(app.fetch).not.toHaveBeenCalled();
+  });
+
+  it('returns no private data for anonymous GETs, malformed bodies, or unavailable routes', () => {
+    const app = fixture();
+    expect(app.get({ parameter: { o: 'rss' } })).toEqual(denied);
+    expect(app.post('{broken')).toEqual(denied);
+    expect(app.post({ action: 'send', to: work })).toEqual(denied);
+    expect(app.post({ action: 'exchange_session', idToken: idToken({}) }, 'application/x-www-form-urlencoded')).toEqual(denied);
+    expect(app.fetch).not.toHaveBeenCalled();
+  });
+});
