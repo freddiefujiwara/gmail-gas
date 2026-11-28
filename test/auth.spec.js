@@ -200,3 +200,48 @@ describe('synthetic Gmail RSS preview', () => {
     expect(xml).toContain('📨…</description>');
   });
 });
+
+describe('mail compose confirmation preview', () => {
+  const draft = { to: 'recipient@example.test', subject: '架空の件名', message: '架空の本文\n二行目' };
+  it('is disabled by default and needs an authenticated session when enabled', () => {
+    const app = fixture();
+    const { sessionToken } = app.login(idToken({}));
+    expect(app.post({ action: 'compose_status', sessionToken })).toEqual(denied);
+    expect(app.post({ action: 'prepare_compose', sessionToken, ...draft })).toEqual(denied);
+    app.properties.COMPOSE_MODE = 'preview';
+    expect(app.post({ action: 'prepare_compose', ...draft })).toEqual(denied);
+    expect(app.post({ action: 'compose_status', sessionToken })).toEqual({ ok: true, mode: 'preview' });
+  });
+
+  it('rejects multiple destinations, line breaks in headers, and oversized or blank drafts', () => {
+    const app = fixture();
+    app.properties.COMPOSE_MODE = 'preview';
+    const { sessionToken } = app.login(idToken({}));
+    for (const invalid of [
+      { to: 'one@example.test,two@example.test' }, { to: 'name <example@example.test>' },
+      { subject: 'Header\r\nInjected' }, { message: ' ' }, { message: 'あ'.repeat(4001) },
+    ]) {
+      expect(app.post({ action: 'prepare_compose', sessionToken, ...draft, ...invalid }))
+        .toEqual({ ok: false, error: 'invalid_draft' });
+    }
+  });
+
+  it('only confirms the original draft and session before expiry without sending or returning draft data', () => {
+    const app = fixture();
+    app.properties.COMPOSE_MODE = 'preview';
+    const { sessionToken } = app.login(idToken({}));
+    const other = app.login(idToken({})).sessionToken;
+    const prepare = app.post({ action: 'prepare_compose', sessionToken, ...draft });
+    expect(prepare).toMatchObject({ ok: true, mode: 'preview' });
+    expect(JSON.stringify(prepare)).not.toContain(draft.to);
+    const confirm = patch => app.post({ action: 'confirm_compose', sessionToken, ...draft, ...patch });
+    const rejected = { ok: false, error: 'confirmation_required' };
+    expect(confirm()).toEqual(rejected);
+    for (const patch of [{ to: 'another@example.test' }, { subject: '変更' }, { message: '変更' }, { sessionToken: other }]) {
+      expect(confirm({ confirmation: prepare.confirmation, ...patch })).toEqual(rejected);
+    }
+    expect(confirm({ confirmation: prepare.confirmation })).toEqual({ ok: true, mode: 'preview', sent: false });
+    app.at(now + 5 * 60 * 1000);
+    expect(confirm({ confirmation: prepare.confirmation })).toEqual(rejected);
+  });
+});
