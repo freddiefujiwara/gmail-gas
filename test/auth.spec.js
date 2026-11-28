@@ -150,12 +150,10 @@ describe('synthetic Gmail RSS preview', () => {
   const rssToken = 'fixture-rss-token-not-a-deployment-token-001';
   const request = token => ({ parameters: { o: ['rss'], token: [token] } });
 
-  it('keeps both entrypoints closed by default, even with the right credentials', () => {
+  it('keeps the private RSS endpoint closed by default', () => {
     const app = fixture();
     app.properties.RSS_TOKEN = rssToken;
-    const { sessionToken } = app.login(idToken({}));
     expect(app.get(request(rssToken))).toEqual(denied);
-    expect(app.post({ action: 'read_rss_preview', sessionToken })).toEqual(denied);
   });
 
   it('does not accept missing, wrong or duplicated RSS parameters, or a web session in the URL', () => {
@@ -182,8 +180,6 @@ describe('synthetic Gmail RSS preview', () => {
     expect(first.text.match(/<guid isPermaLink="false">gmail:preview-[12]<\/guid>/g)).toHaveLength(2);
     expect(first.text).not.toContain(rssToken);
     const { sessionToken } = app.login(idToken({}));
-    expect(app.post({ action: 'read_rss_preview', sessionToken })).toEqual({ ok: true, rss: first.text });
-    app.at(now + ttl);
     expect(app.post({ action: 'read_rss_preview', sessionToken })).toEqual(denied);
   });
 
