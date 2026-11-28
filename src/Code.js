@@ -219,7 +219,7 @@ function doPost(event) {
         !['text/plain', 'application/json'].includes(mime)) return authOutput({ ok: false });
 
     const body = JSON.parse(text);
-    if (!['exchange_session', 'validate_session', 'read_rss_preview'].includes(body?.action)) {
+    if (!['exchange_session', 'validate_session'].includes(body?.action)) {
       return authOutput({ ok: false });
     }
     const settings = authSettings();
@@ -233,9 +233,6 @@ function doPost(event) {
       const session = validateSession(body.sessionToken, settings, now);
       if (session && body.action === 'validate_session') {
         return authOutput({ ok: true, expiresAt: session.expiresAt });
-      }
-      if (session && body.action === 'read_rss_preview' && rssPreviewEnabled()) {
-        return authOutput({ ok: true, rss: rssSnapshot(RSS_PREVIEW_MESSAGES) });
       }
     }
   } catch {
