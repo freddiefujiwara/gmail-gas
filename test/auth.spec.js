@@ -37,7 +37,7 @@ try {
   rmSync(dir, { recursive: true, force: true });
 }
 
-function fixture() {
+function fixture(extra = {}) {
   let time = now;
   const properties = { GOOGLE_CLIENT_ID: client, ALLOWED_EMAILS: gmail + ', ' + work, SESSION_SECRET: secret };
   const fetch = vi.fn(() => ({
@@ -47,6 +47,7 @@ function fixture() {
   }));
   const cache = new Map();
   const context = createContext({
+    ...extra,
     Date: class extends Date { static now() { return time; } },
     PropertiesService: { getScriptProperties: () => ({ getProperty: key => properties[key] ?? null }) },
     CacheService: { getScriptCache: () => ({ get: key => cache.get(key) ?? null, put: (key, value) => cache.set(key, value) }) },
@@ -243,5 +244,107 @@ describe('mail compose confirmation preview', () => {
     expect(confirm({ confirmation: prepare.confirmation })).toEqual({ ok: true, mode: 'preview', sent: false });
     app.at(now + 5 * 60 * 1000);
     expect(confirm({ confirmation: prepare.confirmation })).toEqual(rejected);
+  });
+});
+
+describe('explicitly enabled mail dispatch', () => {
+  const draft = { to: 'recipient@example.test', subject: '=1+2', message: 'private body fixture' };
+  function setup() {
+    const rows = [];
+    const isLocked = { value: false };
+    const log = {
+      getLastRow: () => rows.length,
+      appendRow: row => rows.push([...row]),
+      getRange(start, col, len = 1, width = 1) {
+        return {
+          getValues: () => rows.slice(start - 1, start - 1 + len).map(r => r.slice(col - 1, col - 1 + width)),
+          setValue: value => { rows[start - 1][col - 1] = value; },
+          createTextFinder: value => ({
+            matchEntireCell() { return this; },
+            matchCase() { return this; },
+            findAll: () => rows.slice(start - 1, start - 1 + len)
+              .flatMap((r, i) => r[col - 1] === value ? [{ getRow: () => start + i }] : []),
+          }),
+        };
+      },
+    };
+    const flush = vi.fn();
+    const send = vi.fn(() => {
+      expect(isLocked.value).toBe(true);
+      expect(rows.at(-1)[6]).toBe('pending');
+      expect(flush).toHaveBeenCalled();
+    });
+    const app = fixture({
+      GmailApp: { sendEmail: send },
+      SpreadsheetApp: { openById: () => ({ getSheetByName: () => log }), flush },
+      LockService: { getScriptLock: () => ({
+        tryLock: () => {
+          if (isLocked.value) return false;
+          isLocked.value = true;
+          return true;
+        },
+        releaseLock: () => { isLocked.value = false; },
+      }) },
+    });
+    const { sessionToken } = app.login(idToken({}));
+    const post = (action, patch = {}) => app.post({ action, sessionToken, ...draft, ...patch });
+    function live() {
+      app.properties.COMPOSE_MODE = 'send';
+      app.properties.COMPOSE_SEND_TO = draft.to;
+      app.properties.COMPOSE_SEND_LOG_ID = 'fixture_id_never_use_in_prod';
+    }
+    return { app, post, live, rows, send, flush, isLocked };
+  }
+
+  it('refuses missing configuration, wrong recipient or a preview proof', () => {
+    const s = setup();
+    s.app.properties.COMPOSE_MODE = 'send';
+    expect(s.post('compose_status')).toEqual(denied);
+    s.app.properties.COMPOSE_MODE = 'preview';
+    const { confirmation } = s.post('prepare_compose');
+    s.live();
+    expect(s.post('prepare_compose', { to: 'alien@example.test' })).toEqual({ ok: false, error: 'recipient_not_allowed' });
+    expect(s.post('confirm_compose', { confirmation })).toEqual({ ok: false, error: 'confirmation_required' });
+    expect(s.send).not.toHaveBeenCalled();
+  });
+
+  it('reserves before dispatch, deduplicates a repeat and records no plaintext body', () => {
+    const s = setup();
+    s.live();
+    const { confirmation } = s.post('prepare_compose');
+    expect(s.post('confirm_compose', { confirmation })).toEqual({ ok: true, mode: 'send', sent: true });
+    expect(s.post('confirm_compose', { confirmation })).toEqual({ ok: true, mode: 'send', sent: true, duplicate: true });
+    s.app.at(now + 60_000);
+    const renewed = s.post('prepare_compose').confirmation;
+    expect(s.post('confirm_compose', { confirmation: renewed }).duplicate).toBe(true);
+    expect(s.send).toHaveBeenCalledExactlyOnceWith(draft.to, draft.subject, draft.message);
+    expect(s.rows[1][5]).toBe("'=1+2");
+    expect(s.rows[1][6]).toBe('sent');
+    expect(JSON.stringify(s.rows)).not.toContain(draft.message);
+  });
+
+  it('never retries an uncertain dispatch, even with a newly prepared confirmation', () => {
+    const s = setup();
+    s.live();
+    s.send.mockImplementation(() => { throw new Error('uncertain delivery'); });
+    const { confirmation } = s.post('prepare_compose');
+    expect(s.post('confirm_compose', { confirmation }).error).toBe('delivery_unconfirmed');
+    expect(s.rows[1][6]).toBe('unknown');
+    s.app.at(now + 16 * 60_000);
+    const renewed = s.post('prepare_compose').confirmation;
+    expect(s.post('confirm_compose', { confirmation: renewed }).error).toBe('delivery_unconfirmed');
+    expect(s.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dispatch if the reservation cannot be flushed or another confirmation holds the lock', () => {
+    const s = setup();
+    s.live();
+    const { confirmation } = s.post('prepare_compose');
+    s.isLocked.value = true;
+    expect(s.post('confirm_compose', { confirmation }).error).toBe('busy');
+    s.isLocked.value = false;
+    s.flush.mockImplementationOnce(() => { throw new Error('Sheets unavailable'); });
+    expect(s.post('confirm_compose', { confirmation })).toEqual(denied);
+    expect(s.send).not.toHaveBeenCalled();
   });
 });
