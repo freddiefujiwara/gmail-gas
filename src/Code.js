@@ -127,7 +127,87 @@ function authOutput(value) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
-function doGet() {
+const MAX_ITEMS = 20;
+const MAX_EXCERPT = 500;
+
+function xmlText(value) {
+  return String(value ?? '').replace(/[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+
+function excerpt(value) {
+  let result = '';
+  let count = 0;
+  for (const character of String(value ?? '')) {
+    if (count++ === MAX_EXCERPT) return result + '…';
+    result += character;
+  }
+  return result;
+}
+
+// Accept an already-bounded batch of message metadata and plaintext. No I/O.
+function rssSnapshot(messages) {
+  const seen = new Set();
+  const rows = messages.filter(m => m && typeof m.date === 'string')
+    .map(m => ({ ...m, timestamp: Date.parse(m.date) }))
+    .filter(m => typeof m.id === 'string' && /^[a-zA-Z0-9_-]+$/.test(m.id) && Number.isFinite(m.timestamp))
+    .sort((a, b) => b.timestamp - a.timestamp || (a.id < b.id ? -1 : a.id === b.id ? 0 : 1));
+  const items = [];
+  for (const row of rows) {
+    if (seen.has(row.id)) continue;
+    seen.add(row.id);
+    items.push([
+      '<item>',
+      '<guid isPermaLink="false">gmail:' + row.id + '</guid>',
+      '<title>' + xmlText(row.subject || '（件名なし）') + '</title>',
+      '<dc:creator>' + xmlText(row.from) + '</dc:creator>',
+      '<pubDate>' + new Date(row.timestamp).toUTCString() + '</pubDate>',
+      // RSS descriptions can contain HTML; escape once for text within HTML
+      // and again for the surrounding XML.
+      '<description>' + xmlText(xmlText(excerpt(row.body))) + '</description>',
+      '</item>',
+    ].join(''));
+    if (items.length === MAX_ITEMS) break;
+  }
+  return '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>' +
+    '<title>Gmail</title><link>https://freddiefujiwara.com/gmail/</link>' +
+    '<description>Gmail の新着メール</description>' + items.join('') + '</channel></rss>';
+}
+
+// v1 preview has no GmailApp calls, even if enabled by mistake on production.
+const RSS_PREVIEW_MESSAGES = [
+  { id: 'preview-2', subject: 'RSS 確認用メール 2', from: 'Preview <sender@example.test>',
+    date: '2026-11-28T12:10:00Z', body: 'これは架空のメールです。実際の Gmail は参照していません。' },
+  { id: 'preview-1', subject: 'RSS 確認用メール 1', from: 'Preview <sender@example.test>',
+    date: '2026-11-28T12:00:00Z', body: '再読み込みしても、同じメッセージとして扱われます。' },
+];
+
+function rssPreviewEnabled() {
+  return PropertiesService.getScriptProperties().getProperty('RSS_MODE') === 'fixture';
+}
+
+function authorizedRssQuery(event) {
+  const queries = event?.parameters;
+  if (queries?.o?.length !== 1 || queries.o[0] !== 'rss' || queries?.token?.length !== 1) return false;
+  const value = queries.token[0];
+  if (typeof value !== 'string' || value.length < 32 || value.length > 512) return false;
+  const token = PropertiesService.getScriptProperties().getProperty('RSS_TOKEN');
+  if (typeof token !== 'string' || token.length < 32 || token.length > 512) return false;
+  // Compare fixed-size HMAC results; keep RSS separate from the web session.
+  return equalSignature(sessionSignature('rss/v1', token), sessionSignature('rss/v1', value));
+}
+
+function doGet(event) {
+  try {
+    if (rssPreviewEnabled() && authorizedRssQuery(event)) {
+      return ContentService.createTextOutput(rssSnapshot(RSS_PREVIEW_MESSAGES))
+        .setMimeType(ContentService.MimeType.RSS);
+    }
+  } catch {
+    // No credential or data is returned when configuration or verification fails.
+  }
   return authOutput({ ok: false });
 }
 
@@ -139,7 +219,7 @@ function doPost(event) {
         !['text/plain', 'application/json'].includes(mime)) return authOutput({ ok: false });
 
     const body = JSON.parse(text);
-    if (body?.action !== 'exchange_session' && body?.action !== 'validate_session') {
+    if (!['exchange_session', 'validate_session', 'read_rss_preview'].includes(body?.action)) {
       return authOutput({ ok: false });
     }
     const settings = authSettings();
@@ -151,7 +231,12 @@ function doPost(event) {
       if (identity) return authOutput({ ok: true, ...issueSession(identity, settings.secret, now) });
     } else {
       const session = validateSession(body.sessionToken, settings, now);
-      if (session) return authOutput({ ok: true, expiresAt: session.expiresAt });
+      if (session && body.action === 'validate_session') {
+        return authOutput({ ok: true, expiresAt: session.expiresAt });
+      }
+      if (session && body.action === 'read_rss_preview' && rssPreviewEnabled()) {
+        return authOutput({ ok: true, rss: rssSnapshot(RSS_PREVIEW_MESSAGES) });
+      }
     }
   } catch {
     // Do not log credentials, token payloads, or upstream response details.
