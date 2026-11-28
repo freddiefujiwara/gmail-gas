@@ -213,8 +213,15 @@ function doGet(event) {
 
 const COMPOSE_CONFIRM_WINDOW_MS = 5 * 60 * 1000;
 
-function composePreviewEnabled() {
-  return PropertiesService.getScriptProperties().getProperty('COMPOSE_MODE') === 'preview';
+function composeMode() {
+  const props = PropertiesService.getScriptProperties();
+  const mode = props.getProperty('COMPOSE_MODE');
+  if (mode === 'preview') return { mode };
+  if (mode !== 'send') return null;
+  const recipient = normalizedEmail(props.getProperty('COMPOSE_SEND_TO'));
+  const logId = props.getProperty('COMPOSE_SEND_LOG_ID');
+  if (!recipient || !/^[\w-]{20,120}$/.test(logId || '')) return null;
+  return { mode, recipient, logId };
 }
 
 function composeDraft(body) {
@@ -231,31 +238,100 @@ function composeDraft(body) {
   return { to, subject, message };
 }
 
-function composeSignature(deadline, sessionToken, draft, secret) {
-  const data = JSON.stringify([deadline, sessionToken, draft.to, draft.subject, draft.message]);
-  const mac = Utilities.computeHmacSha256Signature('gmail-gas/compose-preview/v1:' + data, secret);
+function composeSignature(mode, deadline, sessionToken, draft, secret) {
+  const data = JSON.stringify([mode, deadline, sessionToken, draft.to, draft.subject, draft.message]);
+  const mac = Utilities.computeHmacSha256Signature('gmail-gas/compose/v2:' + data, secret);
   return Utilities.base64EncodeWebSafe(mac).replace(/=+$/, '');
 }
 
-function runComposePreview(body, session, settings, now) {
-  if (body.action === 'compose_status') {
-    return composePreviewEnabled() ? { ok: true, mode: 'preview' } : { ok: false };
+const SEND_LOG_NAME = 'send_log';
+const SEND_LOG_COLUMNS = ['attempt_id', 'draft_fingerprint', 'time', 'source', 'recipient', 'subject', 'status'];
+const SEND_DUPLICATE_WINDOW_MS = 15 * 60 * 1000;
+
+function openSendLog(logId) {
+  const spreadsheet = SpreadsheetApp.openById(logId);
+  let sheet = spreadsheet.getSheetByName(SEND_LOG_NAME);
+  if (!sheet) sheet = spreadsheet.insertSheet(SEND_LOG_NAME);
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(SEND_LOG_COLUMNS);
+  } else {
+    const columns = sheet.getRange(1, 1, 1, SEND_LOG_COLUMNS.length).getValues()[0];
+    if (!SEND_LOG_COLUMNS.every((name, i) => columns[i] === name)) throw new Error('Unexpected send log schema');
   }
-  if (!composePreviewEnabled()) return { ok: false };
+  return sheet;
+}
+
+function textCell(value) {
+  return "'" + value; // Treat recipient and subject as literal spreadsheet text.
+}
+
+function dispatchCompose(draft, proof, settings, config, deadline) {
+  const unknown = { ok: false, error: 'delivery_unconfirmed' };
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1500)) return { ok: false, error: 'busy' };
+  try {
+    const now = Date.now();
+    if (deadline <= now) return { ok: false, error: 'confirmation_required' };
+    const sheet = openSendLog(config.logId);
+    const fingerprint = composeSignature('dedupe', 0, '', { ...draft, to: normalizedEmail(draft.to) }, settings.secret);
+    const last = sheet.getLastRow();
+    if (last > 1) {
+      const matching = sheet.getRange(2, 2, last - 1, 1)
+        .createTextFinder(fingerprint).matchEntireCell(true).matchCase(true).findAll();
+      for (const match of matching) {
+        const [previousProof, , timestamp, , , , state] = sheet.getRange(match.getRow(), 1, 1, SEND_LOG_COLUMNS.length).getValues()[0];
+        // A prior ambiguous attempt is never silently retried, even with a new proof.
+        if (state !== 'sent') return unknown;
+        if (previousProof === proof || now - new Date(timestamp).getTime() < SEND_DUPLICATE_WINDOW_MS) {
+          return { ok: true, mode: 'send', sent: true, duplicate: true };
+        }
+      }
+    }
+    const row = last + 1;
+    sheet.appendRow([proof, fingerprint, new Date(now), 'compose', textCell(draft.to), textCell(draft.subject), 'pending']);
+    // Reserve durably before calling Gmail; a crash leaves a conservative refusal.
+    SpreadsheetApp.flush();
+    let state = 'sent';
+    try {
+      GmailApp.sendEmail(draft.to, draft.subject, draft.message);
+    } catch {
+      state = 'unknown';
+    }
+    try {
+      if (sheet.getRange(row, 1).getValues()[0]?.[0] !== proof) return unknown;
+      sheet.getRange(row, SEND_LOG_COLUMNS.length).setValue(state);
+      SpreadsheetApp.flush();
+    } catch {
+      return unknown;
+    }
+    return state === 'sent' ? { ok: true, mode: 'send', sent: true } : unknown;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function runCompose(body, session, settings, now) {
+  const config = composeMode();
+  if (!config) return { ok: false };
+  const { mode } = config;
+  if (body.action === 'compose_status') return { ok: true, mode };
   const draft = composeDraft(body);
   if (!draft) return { ok: false, error: 'invalid_draft' };
+  if (mode === 'send' && normalizedEmail(draft.to) !== config.recipient) {
+    return { ok: false, error: 'recipient_not_allowed' };
+  }
   if (body.action === 'prepare_compose') {
     const deadline = Math.min(now + COMPOSE_CONFIRM_WINDOW_MS, Date.parse(session.expiresAt));
-    const mac = composeSignature(deadline, body.sessionToken, draft, settings.secret);
-    return { ok: true, mode: 'preview', confirmation: deadline + '.' + mac };
+    const mac = composeSignature(mode, deadline, body.sessionToken, draft, settings.secret);
+    return { ok: true, mode, confirmation: deadline + '.' + mac };
   }
   const confirmation = typeof body.confirmation === 'string' &&
     /^(\d{13})\.([\w-]{43})$/.exec(body.confirmation);
   if (!confirmation || Number(confirmation[1]) <= now) return { ok: false, error: 'confirmation_required' };
-  const mac = composeSignature(Number(confirmation[1]), body.sessionToken, draft, settings.secret);
+  const mac = composeSignature(mode, Number(confirmation[1]), body.sessionToken, draft, settings.secret);
   if (!equalSignature(mac, confirmation[2])) return { ok: false, error: 'confirmation_required' };
-  // Preview only: never invoke Gmail or save any part of the draft.
-  return { ok: true, mode: 'preview', sent: false };
+  if (mode === 'preview') return { ok: true, mode, sent: false };
+  return dispatchCompose(draft, mac, settings, config, Number(confirmation[1]));
 }
 
 function doPost(event) {
@@ -281,7 +357,7 @@ function doPost(event) {
       if (session && body.action === 'validate_session') {
         return authOutput({ ok: true, expiresAt: session.expiresAt });
       }
-      if (session) return authOutput(runComposePreview(body, session, settings, now));
+      if (session) return authOutput(runCompose(body, session, settings, now));
     }
   } catch {
     // Do not log credentials, token payloads, or upstream response details.
