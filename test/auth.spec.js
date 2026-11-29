@@ -61,6 +61,7 @@ function fixture(extra = {}) {
       newBlob: bytes => ({ getDataAsString: () => Buffer.from(bytes).toString('utf8') }),
       base64DecodeWebSafe: value => Array.from(Buffer.from(value, 'base64url')),
       base64EncodeWebSafe: value => Buffer.from(value).toString('base64url'),
+      base64Encode: value => Buffer.from(value).toString('base64'),
       computeHmacSha256Signature: (value, key) => [...createHmac('sha256', key).update(value).digest()],
       getUuid: randomUUID,
     },
@@ -455,5 +456,121 @@ describe('ai-gas bridge fixtures', () => {
     expect(JSON.stringify(reply)).not.toContain(input.message);
     expect(app.post({ ...input, id: 'id] header' })).toEqual({ ok: false, error: 'invalid_request' });
     expect(app.post({ ...input, round: 0 })).toEqual({ ok: false, error: 'invalid_request' });
+  });
+});
+
+describe('ai-gas bridge live', () => {
+  const token = 'live-bridge-token-not-real-1234567890';
+  const muse = 'claude-fixture@example.test';
+  const id = 'test-conversation';
+  const tag = '[ai-gas:' + id + ']';
+
+  function message(overrides = {}) {
+    return {
+      from: muse, date: new Date('2026-11-28T10:00:00.000Z'), id: 'msg-1',
+      subject: tag + ' 質問', body: '架空の返信本文', attachments: [],
+      reply: vi.fn(),
+      getFrom() { return this.from; },
+      getDate() { return this.date; },
+      getId() { return this.id; },
+      getSubject() { return this.subject; },
+      getPlainBody() { return this.body; },
+      getAttachments() { return this.attachments; },
+      ...overrides,
+    };
+  }
+  function thread(messages) {
+    return {
+      messages, markRead: vi.fn(), moveToArchive: vi.fn(),
+      getMessages() { return this.messages; },
+    };
+  }
+  function setup(threads = []) {
+    const sendEmail = vi.fn(() => ({ getId: () => 'thread-new' }));
+    const search = vi.fn(() => threads);
+    const app = fixture({ GmailApp: { sendEmail, search } });
+    app.properties.API_TOKEN = token;
+    app.properties.BRIDGE_MODE = 'live';
+    return { app, sendEmail, search };
+  }
+  const base = { id, round: 1, token };
+
+  it('fails closed without live mode or the internal token, and preview actions stay off', () => {
+    const { app } = setup();
+    const send = { ...base, action: 'bridge_send', to: muse, subject: tag + ' q', message: 'body' };
+    expect(app.post({ ...send, token: 'x'.repeat(40) })).toEqual(denied);
+    app.properties.BRIDGE_MODE = 'fixture';
+    expect(app.post(send)).toEqual(denied);
+    app.properties.BRIDGE_MODE = 'live';
+    expect(app.post({ action: 'bridge_preview_send', id, round: 1, message: 'x', token })).toEqual(denied);
+    expect(app.post({ ...send, id: 'bad]id' })).toEqual({ ok: false, error: 'invalid_request' });
+  });
+
+  it('sends a new mail once and reports an unconfirmed failure without details', () => {
+    const { app, sendEmail } = setup();
+    const send = { ...base, action: 'bridge_send', to: muse, subject: tag + ' q', message: '架空の質問' };
+    expect(app.post(send)).toEqual({ ok: true, mode: 'live', sent: true, ref: 'live-send:thread-new' });
+    expect(sendEmail).toHaveBeenCalledExactlyOnceWith(muse, tag + ' q', '架空の質問');
+    sendEmail.mockImplementation(() => { throw new Error('smtp detail must not leak'); });
+    const failed = app.post(send);
+    expect(failed).toEqual({ ok: false, error: 'delivery_unconfirmed' });
+    expect(JSON.stringify(failed)).not.toContain('smtp');
+  });
+
+  it('replies to the newest Muse message and archives every tagged thread', () => {
+    const older = message({ id: 'msg-old', date: new Date('2026-11-28T09:00:00.000Z') });
+    const newer = message({ id: 'msg-new', date: new Date('2026-11-28T11:00:00.000Z') });
+    const mine = message({ id: 'msg-mine', from: 'owner-fixture@gmail.com' });
+    const t1 = thread([older, mine]);
+    const t2 = thread([newer]);
+    const { app, sendEmail } = setup([t1, t2]);
+    const result = app.post({ ...base, action: 'bridge_reply', museEmail: muse, subject: 'Re: ' + tag + ' q', message: '架空の追加質問' });
+    expect(result).toMatchObject({ ok: true, mode: 'live', sent: true, via: 'reply' });
+    expect(newer.reply).toHaveBeenCalledExactlyOnceWith('架空の追加質問');
+    expect(older.reply).not.toHaveBeenCalled();
+    expect(sendEmail).not.toHaveBeenCalled();
+    for (const t of [t1, t2]) {
+      expect(t.markRead).toHaveBeenCalled();
+      expect(t.moveToArchive).toHaveBeenCalled();
+    }
+  });
+
+  it('falls back to a new addressed mail when Muse has not replied, and reports a missing thread', () => {
+    const mine = message({ id: 'msg-mine', from: 'owner-fixture@gmail.com' });
+    const s1 = setup([thread([mine])]);
+    const result = s1.app.post({ ...base, action: 'bridge_reply', museEmail: muse, subject: 'Re: ' + tag + ' q', message: '続き' });
+    expect(result).toMatchObject({ ok: true, via: 'new' });
+    expect(s1.sendEmail).toHaveBeenCalledExactlyOnceWith(muse, 'Re: ' + tag + ' q', '続き');
+    const s2 = setup([]);
+    expect(s2.app.post({ ...base, action: 'bridge_reply', museEmail: muse, subject: 'Re: x', message: '続き' }))
+      .toEqual({ ok: false, error: 'thread_not_found' });
+  });
+
+  it('collects only unseen Muse replies, with image attachments as base64', () => {
+    const png = {
+      getContentType: () => 'image/png', getSize: () => 3,
+      getBytes: () => new Uint8Array([1, 2, 3]), getName: () => 'shot.png',
+    };
+    const pdf = {
+      getContentType: () => 'application/pdf', getSize: () => 3,
+      getBytes: () => new Uint8Array([1, 2, 3]), getName: () => 'doc.pdf',
+    };
+    const seenMsg = message({ id: 'msg-seen' });
+    const fresh = message({ id: 'msg-fresh', attachments: [png, pdf] });
+    const mine = message({ id: 'msg-mine', from: 'owner-fixture@gmail.com' });
+    const { app } = setup([thread([seenMsg, fresh, mine])]);
+    const result = app.post({ ...base, action: 'bridge_replies', museEmail: muse, seen: ['msg-seen'] });
+    expect(result.ok).toBe(true);
+    expect(result.mode).toBe('live');
+    expect(result.replies).toHaveLength(1);
+    expect(result.replies[0]).toMatchObject({
+      id: 'msg-fresh', subject: tag + ' 質問', message: '架空の返信本文',
+      receivedAt: '2026-11-28T10:00:00.000Z',
+      attachments: [{ name: 'shot.png', contentType: 'image/png', dataBase64: 'AQID' }],
+    });
+    expect(app.post({ ...base, action: 'bridge_replies', museEmail: 'not-an-email', seen: [] }))
+      .toEqual({ ok: false, error: 'invalid_request' });
+    expect(app.post({ ...base, action: 'bridge_replies', museEmail: muse, seen: ['x'.repeat(65)] }))
+      .toEqual({ ok: false, error: 'invalid_request' });
   });
 });
