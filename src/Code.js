@@ -256,10 +256,13 @@ function composeMode() {
   const mode = props.getProperty('COMPOSE_MODE');
   if (mode === 'preview') return { mode };
   if (mode !== 'send') return null;
-  const recipient = normalizedEmail(props.getProperty('COMPOSE_SEND_TO'));
+  // The recipient is chosen freely in the form (the owner decided this
+  // on 2026-11-29). The remaining guards are the allowlisted login,
+  // the prepare/confirm proof, and the audited send log with its
+  // duplicate window, so send mode still requires the log sheet.
   const logId = props.getProperty('COMPOSE_SEND_LOG_ID');
-  if (!recipient || !/^[\w-]{20,120}$/.test(logId || '')) return null;
-  return { mode, recipient, logId };
+  if (!/^[\w-]{20,120}$/.test(logId || '')) return null;
+  return { mode, logId };
 }
 
 function composeDraft(body) {
@@ -355,9 +358,6 @@ function runCompose(body, session, settings, now) {
   if (body.action === 'compose_status') return { ok: true, mode };
   const draft = composeDraft(body);
   if (!draft) return { ok: false, error: 'invalid_draft' };
-  if (mode === 'send' && normalizedEmail(draft.to) !== config.recipient) {
-    return { ok: false, error: 'recipient_not_allowed' };
-  }
   if (body.action === 'prepare_compose') {
     const deadline = Math.min(now + COMPOSE_CONFIRM_WINDOW_MS, Date.parse(session.expiresAt));
     const mac = composeSignature(mode, deadline, body.sessionToken, draft, settings.secret);
