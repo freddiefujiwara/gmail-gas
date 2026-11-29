@@ -373,19 +373,44 @@ function runCompose(body, session, settings, now) {
 }
 
 const BRIDGE_PREVIEW_ACTIONS = ['bridge_preview_send', 'bridge_preview_replies'];
+const BRIDGE_ACTIONS = ['bridge_send', 'bridge_reply', 'bridge_replies'];
 const BRIDGE_FIXTURE_DATE = '2026-11-28T12:00:00.000Z';
+// Bridge requests may carry the caller's collected message ids, so
+// they get a larger body budget than the interactive auth surface.
+const BRIDGE_MAX_BODY_LENGTH = 200000;
+const BRIDGE_THREAD_SEARCH_LIMIT = 20;
+const BRIDGE_REPLY_BODY_LIMIT = 100000;
+// Attachments cross as base64 inside the bridge response. The caps
+// keep one response well under the UrlFetch size limit; the caller
+// applies its own (larger) per-file limit again when saving.
+const BRIDGE_ATTACHMENT_LIMIT = 4;
+const BRIDGE_ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024;
+const BRIDGE_ATTACHMENT_TOTAL_LIMIT = 30 * 1024 * 1024;
+
+function bridgeTokenOk(body) {
+  const props = PropertiesService.getScriptProperties();
+  const token = props.getProperty('API_TOKEN');
+  const provided = body.token;
+  return typeof token === 'string' && typeof provided === 'string' &&
+    token.length >= 32 && token.length <= 512 && provided.length >= 32 && provided.length <= 512 &&
+    equalSignature(sessionSignature('bridge-fixture/v1', token), sessionSignature('bridge-fixture/v1', provided));
+}
+
+function bridgeLocatorOk(body) {
+  return typeof body.id === 'string' && /^[a-z\d-]{1,64}$/i.test(body.id) &&
+    Number.isSafeInteger(body.round) && body.round >= 1 && body.round <= 1000;
+}
+
+function bridgeTagOf(id) {
+  return '[ai-gas:' + id + ']';
+}
 
 function bridgePreview(body) {
   const denied = { ok: false };
   const props = PropertiesService.getScriptProperties();
   if (props.getProperty('BRIDGE_MODE') !== 'fixture') return denied;
-  const token = props.getProperty('API_TOKEN');
-  const provided = body.token;
-  if (typeof token !== 'string' || typeof provided !== 'string' ||
-      token.length < 32 || token.length > 512 || provided.length < 32 || provided.length > 512 ||
-      !equalSignature(sessionSignature('bridge-fixture/v1', token), sessionSignature('bridge-fixture/v1', provided))) return denied;
-  if (typeof body.id !== 'string' || !/^[a-z\d-]{1,64}$/i.test(body.id) ||
-      !Number.isSafeInteger(body.round) || body.round < 1 || body.round > 1000) {
+  if (!bridgeTokenOk(body)) return denied;
+  if (!bridgeLocatorOk(body)) {
     return { ok: false, error: 'invalid_request' };
   }
   // Stateless and deterministic. No Gmail, Drive, or Spreadsheet access.
@@ -405,15 +430,166 @@ function bridgePreview(body) {
   }] };
 }
 
+// ------------------------------------------------------------- ai-gas bridge (live)
+
+// The live counterpart of the fixture bridge: ai-gas hands its mail
+// work to this project, which is the only one that touches Gmail.
+// Every action needs the internal API token and BRIDGE_MODE=live;
+// anything else fails closed. Mail content (subjects, addresses,
+// bodies) is never logged or echoed back beyond the reply payloads
+// the caller itself needs.
+
+function bridgeLiveSend(body) {
+  const draft = composeDraft(body);
+  if (!draft) return { ok: false, error: 'invalid_request' };
+  let thread = null;
+  try {
+    thread = GmailApp.sendEmail(draft.to, draft.subject, draft.message);
+  } catch {
+    // The send may or may not have happened; the caller must not retry blindly.
+    return { ok: false, error: 'delivery_unconfirmed' };
+  }
+  const ref = thread && typeof thread.getId === 'function'
+    ? 'live-send:' + thread.getId()
+    : 'live-send:' + body.id + ':' + body.round;
+  return { ok: true, mode: 'live', sent: true, ref };
+}
+
+function bridgeLiveReply(body) {
+  const draft = composeDraft({ to: body.museEmail, subject: body.subject, message: body.message });
+  if (!draft) return { ok: false, error: 'invalid_request' };
+  const museEmail = draft.to;
+  const tag = bridgeTagOf(body.id);
+  const threads = GmailApp.search(tag, 0, BRIDGE_THREAD_SEARCH_LIMIT);
+  if (!threads || threads.length === 0) return { ok: false, error: 'thread_not_found' };
+  // Reply to Muse's newest message so the answer stays pinned to
+  // Muse; a bare thread reply would go to the latest sender instead.
+  let latest = null;
+  let latestTime = -Infinity;
+  threads.forEach((thread) => {
+    thread.getMessages().forEach((msg) => {
+      const from = msg.getFrom() || '';
+      if (!from.includes(museEmail)) return;
+      const time = msg.getDate() ? msg.getDate().getTime() : 0;
+      if (time >= latestTime) {
+        latest = msg;
+        latestTime = time;
+      }
+    });
+  });
+  let via;
+  try {
+    if (latest) {
+      latest.reply(draft.message);
+      via = 'reply';
+    } else {
+      GmailApp.sendEmail(museEmail, draft.subject, draft.message);
+      via = 'new';
+    }
+  } catch {
+    return { ok: false, error: 'delivery_unconfirmed' };
+  }
+  // Archiving (read + out of the inbox) is best-effort: the answer
+  // itself has already been sent at this point.
+  try {
+    GmailApp.search(tag, 0, BRIDGE_THREAD_SEARCH_LIMIT).forEach((thread) => {
+      try {
+        thread.markRead();
+        thread.moveToArchive();
+      } catch {
+        // keep archiving the remaining threads
+      }
+    });
+  } catch {
+    // the send already succeeded
+  }
+  return { ok: true, mode: 'live', sent: true, via, ref: 'live-reply:' + body.id + ':' + body.round };
+}
+
+function bridgeLiveReplies(body) {
+  const museEmail = typeof body.museEmail === 'string' ? body.museEmail.trim() : '';
+  if (!composeDraft({ to: museEmail, subject: 'x', message: 'x' })) {
+    return { ok: false, error: 'invalid_request' };
+  }
+  const seen = new Set();
+  if (body.seen !== undefined) {
+    if (!Array.isArray(body.seen) || body.seen.length > 300 ||
+        body.seen.some((id) => typeof id !== 'string' || id.length > 64)) {
+      return { ok: false, error: 'invalid_request' };
+    }
+    body.seen.forEach((id) => seen.add(id));
+  }
+  const threads = GmailApp.search(bridgeTagOf(body.id), 0, BRIDGE_THREAD_SEARCH_LIMIT);
+  const replies = [];
+  let attachmentBytes = 0;
+  (threads || []).forEach((thread) => {
+    thread.getMessages().forEach((msg) => {
+      const from = msg.getFrom() || '';
+      if (!from.includes(museEmail)) return;
+      const msgId = msg.getId();
+      if (!msgId || seen.has(msgId)) return;
+      seen.add(msgId);
+      const attachments = [];
+      let candidates = [];
+      try {
+        candidates = msg.getAttachments() || [];
+      } catch {
+        candidates = [];
+      }
+      candidates.forEach((att) => {
+        if (attachments.length >= BRIDGE_ATTACHMENT_LIMIT) return;
+        try {
+          const type = att.getContentType() || '';
+          if (type.indexOf('image/') !== 0) return;
+          if (att.getSize() > BRIDGE_ATTACHMENT_MAX_BYTES) return;
+          const encoded = Utilities.base64Encode(att.getBytes());
+          if (attachmentBytes + encoded.length > BRIDGE_ATTACHMENT_TOTAL_LIMIT) return;
+          attachmentBytes += encoded.length;
+          attachments.push({ name: att.getName() || '', contentType: type, dataBase64: encoded });
+        } catch {
+          // skip this attachment, keep the reply itself
+        }
+      });
+      const plain = msg.getPlainBody() || '';
+      replies.push({
+        id: msgId,
+        subject: msg.getSubject() || '',
+        receivedAt: (msg.getDate() || new Date(0)).toISOString(),
+        message: plain.length > BRIDGE_REPLY_BODY_LIMIT ? plain.slice(0, BRIDGE_REPLY_BODY_LIMIT) : plain,
+        attachments,
+      });
+    });
+  });
+  return { ok: true, mode: 'live', replies };
+}
+
+function bridgeLive(body) {
+  const denied = { ok: false };
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty('BRIDGE_MODE') !== 'live') return denied;
+  if (!bridgeTokenOk(body)) return denied;
+  if (!bridgeLocatorOk(body)) return { ok: false, error: 'invalid_request' };
+  try {
+    if (body.action === 'bridge_send') return bridgeLiveSend(body);
+    if (body.action === 'bridge_reply') return bridgeLiveReply(body);
+    return bridgeLiveReplies(body);
+  } catch {
+    // No Gmail details (subjects, addresses, bodies) leave this boundary.
+    return { ok: false, error: 'bridge_failed' };
+  }
+}
+
 function doPost(event) {
   try {
     const text = event?.postData?.contents;
     const mime = event?.postData?.type?.split(';')[0].trim().toLowerCase();
-    if (typeof text !== 'string' || text.length > MAX_AUTH_BODY_LENGTH ||
+    if (typeof text !== 'string' || text.length > BRIDGE_MAX_BODY_LENGTH ||
         !['text/plain', 'application/json'].includes(mime)) return authOutput({ ok: false });
 
     const body = JSON.parse(text);
     if (BRIDGE_PREVIEW_ACTIONS.includes(body?.action)) return authOutput(bridgePreview(body));
+    if (BRIDGE_ACTIONS.includes(body?.action)) return authOutput(bridgeLive(body));
+    if (text.length > MAX_AUTH_BODY_LENGTH) return authOutput({ ok: false });
     if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose'].includes(body?.action)) {
       return authOutput({ ok: false });
     }
