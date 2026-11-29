@@ -202,6 +202,83 @@ describe('synthetic Gmail RSS preview', () => {
   });
 });
 
+describe('live Gmail RSS (explicit opt-in)', () => {
+  const rssToken = 'fixture-rss-token-not-a-deployment-token-001';
+  const request = token => ({ parameters: { o: ['rss'], token: [token] } });
+  const fakeMessage = (id, date, body = '本文 ' + id) => ({
+    getId: () => id, getSubject: () => '件名 ' + id, getFrom: () => 'Sender <s@example.test>',
+    getDate: () => new Date(date), getPlainBody: () => body,
+  });
+  const fakeThread = (...messages) => ({ getMessages: () => messages });
+  function liveApp(threads) {
+    const search = vi.fn(() => threads);
+    const app = fixture({ GmailApp: { search } });
+    app.properties.RSS_MODE = 'live';
+    app.properties.RSS_TOKEN = rssToken;
+    return { app, search };
+  }
+
+  it('stays closed without the RSS token and never searches Gmail', () => {
+    const { app, search } = liveApp([fakeThread(fakeMessage('abc123', '2026-11-28T12:00:00Z'))]);
+    expect(app.get(request('x'.repeat(50)))).toEqual(denied);
+    expect(app.get({ parameters: { o: ['rss'] } })).toEqual(denied);
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it('serves the newest message per thread with stable GUIDs, unread-only by default', () => {
+    const older = fakeMessage('aaa111', '2026-11-28T10:00:00Z');
+    const newer = fakeMessage('bbb222', '2026-11-28T12:00:00Z');
+    const other = fakeMessage('ccc333', '2026-11-28T11:00:00Z');
+    const { app, search } = liveApp([fakeThread(older, newer), fakeThread(other)]);
+    const first = app.get(request(rssToken));
+    expect(search).toHaveBeenCalledExactlyOnceWith('in:inbox is:unread', 0, 20);
+    expect(first.mime).toBe('RSS');
+    const ids = [...first.text.matchAll(/<guid isPermaLink="false">gmail:([^<]+)<\/guid>/g)].map(m => m[1]);
+    expect(ids).toEqual(['bbb222', 'ccc333']);
+    expect(app.get(request(rssToken))).toEqual(first);
+    expect(first.text).not.toContain(rssToken);
+  });
+
+  it('widens the scope only when RSS_SCOPE=inbox is configured', () => {
+    const { app, search } = liveApp([fakeThread(fakeMessage('abc123', '2026-11-28T12:00:00Z'))]);
+    app.properties.RSS_SCOPE = 'inbox';
+    expect(app.get(request(rssToken)).mime).toBe('RSS');
+    expect(search).toHaveBeenCalledExactlyOnceWith('in:inbox', 0, 20);
+  });
+
+  it('bounds bodies to an excerpt by default and honors RSS_BODY=full up to the fetch cap', () => {
+    const long = 'あ'.repeat(4500);
+    const { app } = liveApp([fakeThread(fakeMessage('abc123', '2026-11-28T12:00:00Z', long))]);
+    expect(app.get(request(rssToken)).text).toContain('あ'.repeat(500) + '…</description>');
+    app.properties.RSS_BODY = 'full';
+    const full = app.get(request(rssToken)).text;
+    expect(full).toContain('あ'.repeat(4000) + '</description>');
+    expect(full).not.toContain('あ'.repeat(4001));
+  });
+
+  it('skips a message that cannot be read and fails closed when Gmail is unavailable', () => {
+    const broken = { getMessages: () => [{ getId: () => { throw new Error('unreadable'); } }] };
+    const good = fakeThread(fakeMessage('abc123', '2026-11-28T12:00:00Z'));
+    const { app } = liveApp([broken, good]);
+    const feed = app.get(request(rssToken));
+    expect(feed.mime).toBe('RSS');
+    expect(feed.text).toContain('gmail:abc123');
+    const unavailable = fixture();
+    unavailable.properties.RSS_MODE = 'live';
+    unavailable.properties.RSS_TOKEN = rssToken;
+    expect(unavailable.get(request(rssToken))).toEqual(denied);
+  });
+
+  it('fixture mode never touches Gmail even when it is available', () => {
+    const search = vi.fn(() => { throw new Error('must not be called'); });
+    const app = fixture({ GmailApp: { search } });
+    app.properties.RSS_MODE = 'fixture';
+    app.properties.RSS_TOKEN = rssToken;
+    expect(app.get(request(rssToken)).mime).toBe('RSS');
+    expect(search).not.toHaveBeenCalled();
+  });
+});
+
 describe('mail compose confirmation preview', () => {
   const draft = { to: 'recipient@example.test', subject: '架空の件名', message: '架空の本文\n二行目' };
   it('is disabled by default and needs an authenticated session when enabled', () => {

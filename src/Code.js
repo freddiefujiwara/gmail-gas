@@ -136,18 +136,18 @@ function xmlText(value) {
     .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 }
 
-function excerpt(value) {
+function excerpt(value, limit = MAX_EXCERPT) {
   let result = '';
   let count = 0;
   for (const character of String(value ?? '')) {
-    if (count++ === MAX_EXCERPT) return result + '…';
+    if (count++ === limit) return result + '…';
     result += character;
   }
   return result;
 }
 
 // Accept an already-bounded batch of message metadata and plaintext. No I/O.
-function rssSnapshot(messages) {
+function rssSnapshot(messages, bodyLimit = MAX_EXCERPT) {
   const seen = new Set();
   const rows = messages.filter(m => m && typeof m.date === 'string')
     .map(m => ({ ...m, timestamp: Date.parse(m.date) }))
@@ -165,7 +165,7 @@ function rssSnapshot(messages) {
       '<pubDate>' + new Date(row.timestamp).toUTCString() + '</pubDate>',
       // RSS descriptions can contain HTML; escape once for text within HTML
       // and again for the surrounding XML.
-      '<description>' + xmlText(xmlText(excerpt(row.body))) + '</description>',
+      '<description>' + xmlText(xmlText(excerpt(row.body, bodyLimit))) + '</description>',
       '</item>',
     ].join(''));
     if (items.length === MAX_ITEMS) break;
@@ -184,8 +184,43 @@ const RSS_PREVIEW_MESSAGES = [
     date: '2026-11-28T12:00:00Z', body: '再読み込みしても、同じメッセージとして扱われます。' },
 ];
 
-function rssPreviewEnabled() {
-  return PropertiesService.getScriptProperties().getProperty('RSS_MODE') === 'fixture';
+function rssMode() {
+  const mode = PropertiesService.getScriptProperties().getProperty('RSS_MODE');
+  return mode === 'fixture' || mode === 'live' ? mode : null;
+}
+
+const MAX_RSS_BODY = 4000;
+
+function rssBodyLimit() {
+  return PropertiesService.getScriptProperties().getProperty('RSS_BODY') === 'full'
+    ? MAX_RSS_BODY : MAX_EXCERPT;
+}
+
+// Read-only live fetch: search and message getters never change Gmail state
+// (no read-marking, archiving, or labeling). Scope and body size stay
+// configuration, with the narrowest values as defaults.
+function rssLiveMessages(bodyLimit) {
+  const scope = PropertiesService.getScriptProperties().getProperty('RSS_SCOPE');
+  const query = scope === 'inbox' ? 'in:inbox' : 'in:inbox is:unread';
+  const fetchCap = bodyLimit === MAX_EXCERPT ? MAX_EXCERPT + 100 : MAX_RSS_BODY;
+  const messages = [];
+  for (const thread of GmailApp.search(query, 0, MAX_ITEMS)) {
+    try {
+      const threadMessages = thread.getMessages();
+      const message = threadMessages[threadMessages.length - 1];
+      if (!message) continue;
+      messages.push({
+        id: message.getId(),
+        subject: message.getSubject(),
+        from: message.getFrom(),
+        date: message.getDate().toISOString(),
+        body: String(message.getPlainBody() ?? '').slice(0, fetchCap),
+      });
+    } catch {
+      // Skip a message that cannot be read instead of failing the whole feed.
+    }
+  }
+  return messages;
 }
 
 function authorizedRssQuery(event) {
@@ -201,8 +236,11 @@ function authorizedRssQuery(event) {
 
 function doGet(event) {
   try {
-    if (rssPreviewEnabled() && authorizedRssQuery(event)) {
-      return ContentService.createTextOutput(rssSnapshot(RSS_PREVIEW_MESSAGES))
+    const mode = rssMode();
+    if (mode && authorizedRssQuery(event)) {
+      const bodyLimit = rssBodyLimit();
+      const messages = mode === 'fixture' ? RSS_PREVIEW_MESSAGES : rssLiveMessages(bodyLimit);
+      return ContentService.createTextOutput(rssSnapshot(messages, bodyLimit))
         .setMimeType(ContentService.MimeType.RSS);
     }
   } catch {
