@@ -368,20 +368,25 @@ describe('explicitly enabled mail dispatch', () => {
     const post = (action, patch = {}) => app.post({ action, sessionToken, ...draft, ...patch });
     function live() {
       app.properties.COMPOSE_MODE = 'send';
-      app.properties.COMPOSE_SEND_TO = draft.to;
       app.properties.COMPOSE_SEND_LOG_ID = 'fixture_id_never_use_in_prod';
     }
     return { app, post, live, rows, send, flush, isLocked };
   }
 
-  it('refuses missing configuration, wrong recipient or a preview proof', () => {
+  it('refuses missing configuration or a preview proof, and accepts any valid recipient', () => {
     const s = setup();
     s.app.properties.COMPOSE_MODE = 'send';
     expect(s.post('compose_status')).toEqual(denied);
     s.app.properties.COMPOSE_MODE = 'preview';
     const { confirmation } = s.post('prepare_compose');
     s.live();
-    expect(s.post('prepare_compose', { to: 'alien@example.test' })).toEqual({ ok: false, error: 'recipient_not_allowed' });
+    // The recipient is free: preparing for a different valid address
+    // succeeds in send mode (only the draft shape is validated).
+    const prepared = s.post('prepare_compose', { to: 'alien@example.test' });
+    expect(prepared.ok).toBe(true);
+    expect(prepared.mode).toBe('send');
+    expect(typeof prepared.confirmation).toBe('string');
+    expect(s.post('prepare_compose', { to: 'not-an-address' })).toEqual({ ok: false, error: 'invalid_draft' });
     expect(s.post('confirm_compose', { confirmation })).toEqual({ ok: false, error: 'confirmation_required' });
     expect(s.send).not.toHaveBeenCalled();
   });
