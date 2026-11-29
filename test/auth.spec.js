@@ -578,4 +578,26 @@ describe('ai-gas bridge live', () => {
     expect(app.post({ ...base, action: 'bridge_replies', museEmail: muse, seen: ['x'.repeat(65)] }))
       .toEqual({ ok: false, error: 'invalid_request' });
   });
+
+  it('skips oversized images and stops at the per-reply attachment cap', () => {
+    const image = (name, size) => ({
+      getContentType: () => 'image/png', getSize: () => size,
+      getBytes: () => new Uint8Array([1, 2, 3]), getName: () => name,
+    });
+    const fresh = message({
+      id: 'msg-caps',
+      attachments: [
+        image('big.png', 5 * 1024 * 1024 + 1),
+        image('a.png', 3), image('b.png', 3), image('c.png', 3), image('d.png', 3),
+        image('e.png', 3),
+      ],
+    });
+    const { app } = setup([thread([fresh])]);
+    const result = app.post({ ...base, action: 'bridge_replies', museEmail: muse, seen: [] });
+    expect(result.ok).toBe(true);
+    expect(result.replies).toHaveLength(1);
+    // The oversized image is skipped without consuming a slot, and
+    // only the first four fitting images are kept, in original order.
+    expect(result.replies[0].attachments.map(a => a.name)).toEqual(['a.png', 'b.png', 'c.png', 'd.png']);
+  });
 });
