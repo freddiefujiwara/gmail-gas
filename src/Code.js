@@ -161,6 +161,10 @@ function rssSnapshot(messages, bodyLimit = MAX_EXCERPT) {
       '<item>',
       '<guid isPermaLink="false">gmail:' + row.id + '</guid>',
       '<title>' + xmlText(row.subject || '（件名なし）') + '</title>',
+      // The item link opens the /gmail/ detail screen for this message
+      // (sign-in required there). row.id is already restricted to
+      // URL-safe characters by the filter above.
+      '<link>https://freddiefujiwara.com/gmail/?m=' + row.id + '</link>',
       '<dc:creator>' + xmlText(row.from) + '</dc:creator>',
       '<pubDate>' + new Date(row.timestamp).toUTCString() + '</pubDate>',
       // RSS descriptions can contain HTML; escape once for text within HTML

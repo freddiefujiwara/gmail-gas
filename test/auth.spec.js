@@ -197,6 +197,8 @@ describe('synthetic Gmail RSS preview', () => {
     const xml = app.rss([messages[20], ...messages, null]);
     const ids = [...xml.matchAll(/<guid isPermaLink="false">gmail:([^<]+)<\/guid>/g)].map(m => m[1]);
     expect(ids).toEqual(messages.slice(8).reverse().map(m => m.id));
+    const links = [...xml.matchAll(/<link>https:\/\/freddiefujiwara\.com\/gmail\/\?m=([^<]+)<\/link>/g)].map(m => m[1]);
+    expect(links).toEqual(ids);
     expect(xml).toContain('&amp;lt;img');
     expect(xml).not.toContain('<img');
     expect(xml).toContain('📨…</description>');
