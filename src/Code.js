@@ -372,6 +372,141 @@ function runCompose(body, session, settings, now) {
   return dispatchCompose(draft, mac, settings, config, Number(confirmation[1]));
 }
 
+const DETAIL_BODY_LIMIT = 100000;
+const DETAIL_ACTIONS = ['message_detail', 'prepare_reply', 'confirm_reply'];
+
+function validMessageId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value);
+}
+
+function loadMessage(messageId) {
+  try {
+    return GmailApp.getMessageById(messageId) || null;
+  } catch {
+    return null;
+  }
+}
+
+// Read-only detail for the /gmail/ detail screen. Reading never marks
+// the message read or changes any mailbox state.
+function messageDetail(body) {
+  if (!validMessageId(body.messageId)) return { ok: false, error: 'invalid_message' };
+  const message = loadMessage(body.messageId);
+  if (!message) return { ok: false, error: 'not_found' };
+  const plain = message.getPlainBody() || '';
+  const truncated = plain.length > DETAIL_BODY_LIMIT;
+  return {
+    ok: true,
+    message: {
+      id: message.getId(),
+      threadId: message.getThread().getId(),
+      subject: message.getSubject() || '',
+      from: message.getFrom() || '',
+      to: message.getTo() || '',
+      date: message.getDate().toISOString(),
+      body: truncated ? plain.slice(0, DETAIL_BODY_LIMIT) : plain,
+      truncated,
+      isUnread: message.isUnread(),
+    },
+  };
+}
+
+function replySubjectOf(subject) {
+  const base = typeof subject === 'string' ? subject.trim() : '';
+  if (!base) return 'Re:';
+  return /^re\s*:/i.test(base) ? base : 'Re: ' + base;
+}
+
+function replyDraft(body) {
+  if (!validMessageId(body.messageId) || typeof body.message !== 'string') return null;
+  const message = body.message;
+  if (!message.trim() || message.length > 4000 ||
+      /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(message)) return null;
+  return { messageId: body.messageId, message };
+}
+
+// The proof binds the reply to the message it answers: the recipient
+// and subject are re-derived from that message on the server at both
+// prepare and confirm time, never taken from the client.
+function replySignature(mode, deadline, sessionToken, draft, target, secret) {
+  const data = JSON.stringify([mode, deadline, sessionToken, draft.messageId, target.to, target.subject, draft.message]);
+  const mac = Utilities.computeHmacSha256Signature('gmail-gas/reply/v1:' + data, secret);
+  return Utilities.base64EncodeWebSafe(mac).replace(/=+$/, '');
+}
+
+function dispatchReply(draft, target, proof, settings, config, deadline) {
+  const unknown = { ok: false, error: 'delivery_unconfirmed' };
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1500)) return { ok: false, error: 'busy' };
+  try {
+    const now = Date.now();
+    if (deadline <= now) return { ok: false, error: 'confirmation_required' };
+    const sheet = openSendLog(config.logId);
+    const fingerprint = replySignature('dedupe', 0, '', draft, target, settings.secret);
+    const last = sheet.getLastRow();
+    if (last > 1) {
+      const matching = sheet.getRange(2, 2, last - 1, 1)
+        .createTextFinder(fingerprint).matchEntireCell(true).matchCase(true).findAll();
+      for (const match of matching) {
+        const [previousProof, , timestamp, , , , state] = sheet.getRange(match.getRow(), 1, 1, SEND_LOG_COLUMNS.length).getValues()[0];
+        // A prior ambiguous attempt is never silently retried, even with a new proof.
+        if (state !== 'sent') return unknown;
+        if (previousProof === proof || now - new Date(timestamp).getTime() < SEND_DUPLICATE_WINDOW_MS) {
+          return { ok: true, mode: 'send', sent: true, duplicate: true };
+        }
+      }
+    }
+    const row = last + 1;
+    sheet.appendRow([proof, fingerprint, new Date(now), 'reply', textCell(target.to), textCell(target.subject), 'pending']);
+    // Reserve durably before calling Gmail; a crash leaves a conservative refusal.
+    SpreadsheetApp.flush();
+    let state = 'sent';
+    try {
+      target.message.reply(draft.message);
+    } catch {
+      state = 'unknown';
+    }
+    try {
+      if (sheet.getRange(row, 1).getValues()[0]?.[0] !== proof) return unknown;
+      sheet.getRange(row, SEND_LOG_COLUMNS.length).setValue(state);
+      SpreadsheetApp.flush();
+    } catch {
+      return unknown;
+    }
+    return state === 'sent' ? { ok: true, mode: 'send', sent: true } : unknown;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function runReply(body, session, settings, now) {
+  if (body.action === 'message_detail') return messageDetail(body);
+  const config = composeMode();
+  if (!config) return { ok: false };
+  const { mode } = config;
+  const draft = replyDraft(body);
+  if (!draft) return { ok: false, error: 'invalid_draft' };
+  const message = loadMessage(draft.messageId);
+  if (!message) return { ok: false, error: 'not_found' };
+  const target = { message, to: message.getFrom() || '', subject: replySubjectOf(message.getSubject()) };
+  if (body.action === 'prepare_reply') {
+    const deadline = Math.min(now + COMPOSE_CONFIRM_WINDOW_MS, Date.parse(session.expiresAt));
+    const mac = replySignature(mode, deadline, body.sessionToken, draft, target, settings.secret);
+    return {
+      ok: true, mode,
+      preview: { to: target.to, subject: target.subject, message: draft.message },
+      confirmation: deadline + '.' + mac,
+    };
+  }
+  const confirmation = typeof body.confirmation === 'string' &&
+    /^(\d{13})\.([\w-]{43})$/.exec(body.confirmation);
+  if (!confirmation || Number(confirmation[1]) <= now) return { ok: false, error: 'confirmation_required' };
+  const mac = replySignature(mode, Number(confirmation[1]), body.sessionToken, draft, target, settings.secret);
+  if (!equalSignature(mac, confirmation[2])) return { ok: false, error: 'confirmation_required' };
+  if (mode === 'preview') return { ok: true, mode, sent: false };
+  return dispatchReply(draft, target, mac, settings, config, Number(confirmation[1]));
+}
+
 const BRIDGE_PREVIEW_ACTIONS = ['bridge_preview_send', 'bridge_preview_replies'];
 const BRIDGE_ACTIONS = ['bridge_send', 'bridge_reply', 'bridge_replies'];
 const BRIDGE_FIXTURE_DATE = '2026-11-28T12:00:00.000Z';
@@ -590,7 +725,7 @@ function doPost(event) {
     if (BRIDGE_PREVIEW_ACTIONS.includes(body?.action)) return authOutput(bridgePreview(body));
     if (BRIDGE_ACTIONS.includes(body?.action)) return authOutput(bridgeLive(body));
     if (text.length > MAX_AUTH_BODY_LENGTH) return authOutput({ ok: false });
-    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose'].includes(body?.action)) {
+    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', ...DETAIL_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });
     }
     const settings = authSettings();
@@ -605,7 +740,9 @@ function doPost(event) {
       if (session && body.action === 'validate_session') {
         return authOutput({ ok: true, expiresAt: session.expiresAt });
       }
-      if (session) return authOutput(runCompose(body, session, settings, now));
+      if (session) return authOutput(DETAIL_ACTIONS.includes(body.action)
+        ? runReply(body, session, settings, now)
+        : runCompose(body, session, settings, now));
     }
   } catch {
     // Do not log credentials, token payloads, or upstream response details.

@@ -432,6 +432,147 @@ describe('explicitly enabled mail dispatch', () => {
   });
 });
 
+describe('message detail and reply', () => {
+  const original = {
+    id: 'msgfixture1',
+    threadId: 'threadfixture1',
+    subject: '架空の用件',
+    from: 'Sender Fixture <sender@example.test>',
+    to: 'owner@example.test',
+    date: new Date('2026-11-28T03:00:00.000Z'),
+    body: '架空の本文です。\n二行目もあります。',
+  };
+  const replyText = '架空の返信です';
+
+  function setup() {
+    const rows = [];
+    const isLocked = { value: false };
+    const log = {
+      getLastRow: () => rows.length,
+      appendRow: row => rows.push([...row]),
+      getRange(start, col, len = 1, width = 1) {
+        return {
+          getValues: () => rows.slice(start - 1, start - 1 + len).map(r => r.slice(col - 1, col - 1 + width)),
+          setValue: value => { rows[start - 1][col - 1] = value; },
+          createTextFinder: value => ({
+            matchEntireCell() { return this; },
+            matchCase() { return this; },
+            findAll: () => rows.slice(start - 1, start - 1 + len)
+              .flatMap((r, i) => r[col - 1] === value ? [{ getRow: () => start + i }] : []),
+          }),
+        };
+      },
+    };
+    const flush = vi.fn();
+    const reply = vi.fn(() => {
+      expect(isLocked.value).toBe(true);
+      expect(rows.at(-1)[6]).toBe('pending');
+    });
+    const message = {
+      getId: () => original.id,
+      getThread: () => ({ getId: () => original.threadId }),
+      getSubject: () => original.subject,
+      getFrom: () => original.from,
+      getTo: () => original.to,
+      getDate: () => original.date,
+      getPlainBody: () => original.body,
+      isUnread: () => true,
+      reply,
+    };
+    const getMessageById = vi.fn(id => {
+      if (id !== original.id) throw new Error('not found fixture');
+      return message;
+    });
+    const app = fixture({
+      GmailApp: { getMessageById },
+      SpreadsheetApp: { openById: () => ({ getSheetByName: () => log }), flush },
+      LockService: { getScriptLock: () => ({
+        tryLock: () => {
+          if (isLocked.value) return false;
+          isLocked.value = true;
+          return true;
+        },
+        releaseLock: () => { isLocked.value = false; },
+      }) },
+    });
+    const { sessionToken } = app.login(idToken({}));
+    const post = (action, patch = {}) => app.post({ action, sessionToken, ...patch });
+    function live() {
+      app.properties.COMPOSE_MODE = 'send';
+      app.properties.COMPOSE_SEND_LOG_ID = 'fixture_id_never_use_in_prod';
+    }
+    return { app, post, live, rows, reply, getMessageById, message };
+  }
+
+  it('returns the full detail for a signed-in owner and rejects bad ids', () => {
+    const s = setup();
+    expect(s.post('message_detail', { messageId: original.id })).toEqual({
+      ok: true,
+      message: {
+        id: original.id,
+        threadId: original.threadId,
+        subject: original.subject,
+        from: original.from,
+        to: original.to,
+        date: original.date.toISOString(),
+        body: original.body,
+        truncated: false,
+        isUnread: true,
+      },
+    });
+    expect(s.post('message_detail', { messageId: 'missing1' })).toEqual({ ok: false, error: 'not_found' });
+    expect(s.post('message_detail', { messageId: 'bad id!' })).toEqual({ ok: false, error: 'invalid_message' });
+    expect(s.post('message_detail', {})).toEqual({ ok: false, error: 'invalid_message' });
+  });
+
+  it('prepares a reply with the server-derived recipient and subject, without sending in preview', () => {
+    const s = setup();
+    s.app.properties.COMPOSE_MODE = 'preview';
+    const prepared = s.post('prepare_reply', { messageId: original.id, message: replyText });
+    expect(prepared.ok).toBe(true);
+    expect(prepared.mode).toBe('preview');
+    expect(prepared.preview).toEqual({ to: original.from, subject: 'Re: ' + original.subject, message: replyText });
+    expect(s.post('confirm_reply', { messageId: original.id, message: replyText, confirmation: prepared.confirmation }))
+      .toEqual({ ok: true, mode: 'preview', sent: false });
+    expect(s.reply).not.toHaveBeenCalled();
+    expect(s.post('prepare_reply', { messageId: original.id, message: ' ' })).toEqual({ ok: false, error: 'invalid_draft' });
+    expect(s.post('prepare_reply', { messageId: 'missing1', message: replyText })).toEqual({ ok: false, error: 'not_found' });
+  });
+
+  it('sends through the audited log in send mode, deduplicates, and never logs the body', () => {
+    const s = setup();
+    s.live();
+    const { confirmation } = s.post('prepare_reply', { messageId: original.id, message: replyText });
+    expect(s.post('confirm_reply', { messageId: original.id, message: replyText, confirmation }))
+      .toEqual({ ok: true, mode: 'send', sent: true });
+    expect(s.post('confirm_reply', { messageId: original.id, message: replyText, confirmation }))
+      .toEqual({ ok: true, mode: 'send', sent: true, duplicate: true });
+    expect(s.reply).toHaveBeenCalledExactlyOnceWith(replyText);
+    expect(s.rows[1][3]).toBe('reply');
+    expect(s.rows[1][6]).toBe('sent');
+    expect(JSON.stringify(s.rows)).not.toContain(replyText);
+    // A proof minted for another message or another text does not confirm.
+    const other = s.post('prepare_reply', { messageId: original.id, message: '別の返信' });
+    expect(s.post('confirm_reply', { messageId: original.id, message: replyText, confirmation: other.confirmation }))
+      .toEqual({ ok: false, error: 'confirmation_required' });
+  });
+
+  it('never retries an uncertain reply dispatch', () => {
+    const s = setup();
+    s.live();
+    s.reply.mockImplementation(() => { throw new Error('uncertain delivery'); });
+    const { confirmation } = s.post('prepare_reply', { messageId: original.id, message: replyText });
+    expect(s.post('confirm_reply', { messageId: original.id, message: replyText, confirmation }).error)
+      .toBe('delivery_unconfirmed');
+    expect(s.rows[1][6]).toBe('unknown');
+    s.app.at(now + 16 * 60_000);
+    const renewed = s.post('prepare_reply', { messageId: original.id, message: replyText }).confirmation;
+    expect(s.post('confirm_reply', { messageId: original.id, message: replyText, confirmation: renewed }).error)
+      .toBe('delivery_unconfirmed');
+    expect(s.reply).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('ai-gas bridge fixtures', () => {
   const token = 'fixture-bridge-token-not-real-123456789';
   const input = { action: 'bridge_preview_send', id: 'test-number', round: 2, message: 'fictional outgoing', token };
