@@ -378,6 +378,11 @@ function runCompose(body, session, settings, now) {
 
 const DETAIL_BODY_LIMIT = 100000;
 const DETAIL_ACTIONS = ['message_detail', 'prepare_reply', 'confirm_reply'];
+const READ_ACTIONS = ['search_threads', 'thread_detail'];
+const SEARCH_PAGE_SIZE = 25;
+const SEARCH_MAX_PAGE = 100;
+const SEARCH_QUERY_LIMIT = 200;
+const SEARCH_SNIPPET_LIMIT = 100;
 
 function validMessageId(value) {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value);
@@ -509,6 +514,125 @@ function runReply(body, session, settings, now) {
   if (!equalSignature(mac, confirmation[2])) return { ok: false, error: 'confirmation_required' };
   if (mode === 'preview') return { ok: true, mode, sent: false };
   return dispatchReply(draft, target, mac, settings, config, Number(confirmation[1]));
+}
+
+// ------------------------------------------------------------- search & thread (read-only)
+
+// The search scope defaults to all mail (the owner decided this on
+// 2026-12-04): a typed query is passed to Gmail exactly as written,
+// with no implicit inbox restriction, and an empty query searches
+// anywhere except spam and trash, mirroring Gmail's "All Mail".
+// Reading never marks messages read or changes any mailbox state,
+// the same rule as message_detail and the RSS feed.
+function searchRequest(body) {
+  if (body.query !== undefined && typeof body.query !== 'string') return null;
+  const query = typeof body.query === 'string' ? body.query.trim() : '';
+  if (query.length > SEARCH_QUERY_LIMIT || /[\x00-\x1f\x7f]/.test(query)) return null;
+  const page = body.page === undefined ? 0 : body.page;
+  if (!Number.isSafeInteger(page) || page < 0 || page > SEARCH_MAX_PAGE) return null;
+  return { query: query || 'in:anywhere -in:spam -in:trash', page };
+}
+
+// Metadata only: the body text never leaves through the list, just a
+// short snippet of the newest message, like the RSS excerpt.
+function threadSummary(thread) {
+  const messages = thread.getMessages();
+  if (!messages || messages.length === 0) return null;
+  const last = messages[messages.length - 1];
+  const plain = String(last.getPlainBody() ?? '').replace(/\s+/g, ' ').trim();
+  let hasAttachment = false;
+  try {
+    hasAttachment = (last.getAttachments({ includeInlineImages: false }) || []).length > 0;
+  } catch {
+    // The flag is decorative; the summary itself must not fail over it.
+  }
+  return {
+    threadId: thread.getId(),
+    subject: thread.getFirstMessageSubject() || '',
+    from: last.getFrom() || '',
+    date: last.getDate().toISOString(),
+    snippet: excerpt(plain, SEARCH_SNIPPET_LIMIT),
+    messageCount: messages.length,
+    isUnread: messages.some(message => message.isUnread()),
+    hasAttachment,
+  };
+}
+
+function searchThreads(body) {
+  const request = searchRequest(body);
+  if (!request) return { ok: false, error: 'invalid_query' };
+  let threads;
+  try {
+    threads = GmailApp.search(request.query, request.page * SEARCH_PAGE_SIZE, SEARCH_PAGE_SIZE);
+  } catch {
+    return { ok: false, error: 'search_failed' };
+  }
+  const summaries = [];
+  for (const thread of threads || []) {
+    try {
+      const summary = threadSummary(thread);
+      if (summary) summaries.push(summary);
+    } catch {
+      // Skip a thread that cannot be read instead of failing the page.
+    }
+  }
+  return {
+    ok: true,
+    page: request.page,
+    pageSize: SEARCH_PAGE_SIZE,
+    hasMore: (threads || []).length === SEARCH_PAGE_SIZE,
+    threads: summaries,
+  };
+}
+
+function threadDetail(body) {
+  if (!validMessageId(body.threadId)) return { ok: false, error: 'invalid_thread' };
+  let thread = null;
+  try {
+    thread = GmailApp.getThreadById(body.threadId);
+  } catch {
+    thread = null;
+  }
+  if (!thread) return { ok: false, error: 'not_found' };
+  const messages = [];
+  for (const message of thread.getMessages()) {
+    const plain = message.getPlainBody() || '';
+    const truncated = plain.length > DETAIL_BODY_LIMIT;
+    let attachments = [];
+    try {
+      attachments = (message.getAttachments({ includeInlineImages: false }) || [])
+        .map(attachment => ({
+          name: attachment.getName() || '',
+          contentType: attachment.getContentType() || '',
+          size: attachment.getSize(),
+        }));
+    } catch {
+      attachments = [];
+    }
+    messages.push({
+      id: message.getId(),
+      subject: message.getSubject() || '',
+      from: message.getFrom() || '',
+      to: message.getTo() || '',
+      date: message.getDate().toISOString(),
+      body: truncated ? plain.slice(0, DETAIL_BODY_LIMIT) : plain,
+      truncated,
+      isUnread: message.isUnread(),
+      attachments,
+    });
+  }
+  return {
+    ok: true,
+    thread: {
+      id: thread.getId(),
+      subject: thread.getFirstMessageSubject() || '',
+      messages,
+    },
+  };
+}
+
+function runRead(body) {
+  return body.action === 'search_threads' ? searchThreads(body) : threadDetail(body);
 }
 
 const BRIDGE_PREVIEW_ACTIONS = ['bridge_preview_send', 'bridge_preview_replies'];
@@ -729,7 +853,7 @@ function doPost(event) {
     if (BRIDGE_PREVIEW_ACTIONS.includes(body?.action)) return authOutput(bridgePreview(body));
     if (BRIDGE_ACTIONS.includes(body?.action)) return authOutput(bridgeLive(body));
     if (text.length > MAX_AUTH_BODY_LENGTH) return authOutput({ ok: false });
-    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', ...DETAIL_ACTIONS].includes(body?.action)) {
+    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', ...READ_ACTIONS, ...DETAIL_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });
     }
     const settings = authSettings();
@@ -744,9 +868,11 @@ function doPost(event) {
       if (session && body.action === 'validate_session') {
         return authOutput({ ok: true, expiresAt: session.expiresAt });
       }
-      if (session) return authOutput(DETAIL_ACTIONS.includes(body.action)
-        ? runReply(body, session, settings, now)
-        : runCompose(body, session, settings, now));
+      if (session) return authOutput(READ_ACTIONS.includes(body.action)
+        ? runRead(body)
+        : DETAIL_ACTIONS.includes(body.action)
+          ? runReply(body, session, settings, now)
+          : runCompose(body, session, settings, now));
     }
   } catch {
     // Do not log credentials, token payloads, or upstream response details.

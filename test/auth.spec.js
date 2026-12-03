@@ -744,3 +744,128 @@ describe('ai-gas bridge live', () => {
     expect(result.replies[0].attachments.map(a => a.name)).toEqual(['a.png', 'b.png', 'c.png', 'd.png']);
   });
 });
+
+describe('mail search and thread detail (read-only)', () => {
+  const fakeAttachment = (name, size = 100) => ({
+    getName: () => name, getContentType: () => 'application/pdf', getSize: () => size,
+  });
+  const fakeMessage = (id, date, body = '本文 ' + id, extra = {}) => ({
+    getId: () => id,
+    getSubject: () => '件名 ' + id,
+    getFrom: () => 'Sender <s@example.test>',
+    getTo: () => 'owner@example.test',
+    getDate: () => new Date(date),
+    getPlainBody: () => body,
+    isUnread: () => extra.unread === true,
+    getAttachments: () => extra.attachments || [],
+    getThread: () => ({ getId: () => extra.threadId || 'thread-' + id }),
+  });
+  const fakeThread = (id, subject, ...messages) => ({
+    getId: () => id,
+    getFirstMessageSubject: () => subject,
+    getMessages: () => messages,
+  });
+
+  function searchApp(threads, searchImpl) {
+    const search = vi.fn(searchImpl || (() => threads));
+    const app = fixture({ GmailApp: { search } });
+    const { sessionToken } = app.login(idToken({}));
+    return { app, search, sessionToken };
+  }
+
+  it('requires a signed-in session and never searches anonymously', () => {
+    const search = vi.fn(() => []);
+    const app = fixture({ GmailApp: { search } });
+    expect(app.post({ action: 'search_threads', query: '', page: 0 })).toEqual(denied);
+    expect(app.post({ action: 'thread_detail', threadId: 'thread1' })).toEqual(denied);
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it('defaults an empty query to all mail and maps thread summaries from the newest message', () => {
+    const older = fakeMessage('aaa111', '2026-11-28T10:00:00Z', '古い本文', { unread: true });
+    const newer = fakeMessage('bbb222', '2026-11-28T12:00:00Z', '新しい\n本文です', {
+      attachments: [fakeAttachment('doc.pdf')],
+    });
+    const thread = fakeThread('thread1', '件名 aaa111', older, newer);
+    const { app, search, sessionToken } = searchApp([thread]);
+    const result = app.post({ action: 'search_threads', sessionToken, query: '  ', page: 0 });
+    expect(search).toHaveBeenCalledExactlyOnceWith('in:anywhere -in:spam -in:trash', 0, 25);
+    expect(result).toEqual({
+      ok: true, page: 0, pageSize: 25, hasMore: false,
+      threads: [{
+        threadId: 'thread1', subject: '件名 aaa111', from: 'Sender <s@example.test>',
+        date: '2026-11-28T12:00:00.000Z', snippet: '新しい 本文です',
+        messageCount: 2, isUnread: true, hasAttachment: true,
+      }],
+    });
+  });
+
+  it('passes a typed query through unchanged and pages by offset', () => {
+    const { app, search, sessionToken } = searchApp([]);
+    const result = app.post({ action: 'search_threads', sessionToken, query: 'from:boss@example.test', page: 2 });
+    expect(search).toHaveBeenCalledExactlyOnceWith('from:boss@example.test', 50, 25);
+    expect(result).toEqual({ ok: true, page: 2, pageSize: 25, hasMore: false, threads: [] });
+  });
+
+  it('reports hasMore only on a full page', () => {
+    const threads = Array.from({ length: 25 }, (_, i) =>
+      fakeThread('t' + i, '件名 ' + i, fakeMessage('m' + i, '2026-11-28T12:00:00Z')));
+    const { app, sessionToken } = searchApp(threads);
+    const result = app.post({ action: 'search_threads', sessionToken, query: 'x', page: 0 });
+    expect(result.hasMore).toBe(true);
+    expect(result.threads).toHaveLength(25);
+  });
+
+  it('rejects malformed queries and pages', () => {
+    const { app, search, sessionToken } = searchApp([]);
+    for (const patch of [
+      { query: 'a'.repeat(201) }, { query: 'bad\nquery' }, { query: 42 },
+      { page: -1 }, { page: 1.5 }, { page: '1' }, { page: 101 },
+    ]) {
+      expect(app.post({ action: 'search_threads', sessionToken, query: '', page: 0, ...patch }))
+        .toEqual({ ok: false, error: 'invalid_query' });
+    }
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it('skips unreadable or empty threads and fails closed when search itself fails', () => {
+    const broken = { getId: () => 'broken', getMessages: () => { throw new Error('unreadable'); } };
+    const empty = fakeThread('empty', '件名', );
+    const good = fakeThread('good', '件名 m1', fakeMessage('m1', '2026-11-28T12:00:00Z'));
+    const { app, sessionToken } = searchApp([broken, empty, good]);
+    const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(result.ok).toBe(true);
+    expect(result.threads.map(t => t.threadId)).toEqual(['good']);
+
+    const failing = searchApp([], () => { throw new Error('gmail down'); });
+    expect(failing.app.post({ action: 'search_threads', sessionToken: failing.sessionToken, query: '', page: 0 }))
+      .toEqual({ ok: false, error: 'search_failed' });
+  });
+
+  it('returns a whole thread with attachment metadata and validates the id', () => {
+    const first = fakeMessage('m1', '2026-11-28T10:00:00Z', '一行目', { attachments: [fakeAttachment('a.pdf', 42)] });
+    const second = fakeMessage('m2', '2026-11-28T11:00:00Z', '二行目', { unread: true });
+    const thread = fakeThread('thread9', '件名 m1', first, second);
+    const getThreadById = vi.fn(id => {
+      if (id !== 'thread9') throw new Error('not found fixture');
+      return thread;
+    });
+    const app = fixture({ GmailApp: { getThreadById } });
+    const { sessionToken } = app.login(idToken({}));
+    const result = app.post({ action: 'thread_detail', sessionToken, threadId: 'thread9' });
+    expect(result.ok).toBe(true);
+    expect(result.thread.id).toBe('thread9');
+    expect(result.thread.messages).toHaveLength(2);
+    expect(result.thread.messages[0]).toMatchObject({
+      id: 'm1', isUnread: false, truncated: false,
+      attachments: [{ name: 'a.pdf', contentType: 'application/pdf', size: 42 }],
+    });
+    expect(result.thread.messages[1]).toMatchObject({ id: 'm2', isUnread: true, attachments: [] });
+    expect(app.post({ action: 'thread_detail', sessionToken, threadId: 'missing1' }))
+      .toEqual({ ok: false, error: 'not_found' });
+    expect(app.post({ action: 'thread_detail', sessionToken, threadId: 'bad id!' }))
+      .toEqual({ ok: false, error: 'invalid_thread' });
+    expect(app.post({ action: 'thread_detail', sessionToken }))
+      .toEqual({ ok: false, error: 'invalid_thread' });
+  });
+});
