@@ -853,44 +853,54 @@ function apiThreadSummary(data) {
   };
 }
 
-// One metadata request per thread, fetched in parallel: enough for a
-// list row (subject, sender, date, snippet, counts, flags) without
-// loading message bodies through GmailApp. Returns null when the
-// fetch itself fails, so the caller can build summaries via GmailApp.
-function apiThreadSummaries(ids) {
-  let responses;
+// Keep the batch on the fast path. If it throws, every row can fall
+// back to GmailApp; HTTP failures in a batch are handled per row.
+function fetchThreadMetadata(ids) {
   try {
     const token = ScriptApp.getOAuthToken();
-    responses = UrlFetchApp.fetchAll(ids.map(id => ({
+    return UrlFetchApp.fetchAll(ids.map(id => ({
       url: API_THREADS_URL + encodeURIComponent(id) + '?format=metadata',
       headers: { Authorization: 'Bearer ' + token },
       muteHttpExceptions: true,
     })));
   } catch {
-    return null;
+    return [];
   }
-  const summaries = [];
-  for (let i = 0; i < ids.length; i++) {
-    try {
-      if (responses[i].getResponseCode() !== 200) continue;
-      const summary = apiThreadSummary(JSON.parse(responses[i].getContentText()));
-      if (summary) summaries.push(summary);
-    } catch {
-      // Skip a thread that cannot be read instead of failing the page.
-    }
-  }
-  return summaries;
 }
 
-function appThreadSummaries(ids) {
+function readThreadMetadata(response, threadId) {
+  try {
+    const status = response?.getResponseCode();
+    if (status === 404) return null; // Removed between listing and loading.
+    if (status === 200) {
+      const data = JSON.parse(response.getContentText());
+      if (data?.id === threadId) return apiThreadSummary(data) || undefined;
+    }
+  } catch {
+    // An unusable response gets the same fallback as an HTTP error.
+  }
+  return undefined;
+}
+
+function threadSummaries(ids) {
+  if (ids.length === 0) return [];
+  const responses = fetchThreadMetadata(ids);
   const summaries = [];
-  for (const threadId of ids) {
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    const summary = readThreadMetadata(responses[i], id);
+    if (summary === null) continue;
+    if (summary !== undefined) {
+      summaries.push(summary);
+      continue;
+    }
     try {
-      const thread = GmailApp.getThreadById(threadId);
-      const summary = thread && threadSummary(thread);
-      if (summary) summaries.push(summary);
+      const thread = GmailApp.getThreadById(id);
+      const fallback = thread && threadSummary(thread);
+      if (!fallback) return null;
+      summaries.push(fallback);
     } catch {
-      // Skip a thread that cannot be read instead of failing the page.
+      return null;
     }
   }
   return summaries;
@@ -903,12 +913,14 @@ function searchThreads(body) {
   const ordered = apiThreadOrder(request.query, pageStart);
   if (ordered) {
     const pageIds = ordered.ids.slice(pageStart, pageStart + SEARCH_PAGE_SIZE);
+    const threads = threadSummaries(pageIds);
+    if (threads === null) return { ok: false, error: 'search_failed' };
     return {
       ok: true,
       page: request.page,
       pageSize: SEARCH_PAGE_SIZE,
       hasMore: ordered.hasMore,
-      threads: apiThreadSummaries(pageIds) || appThreadSummaries(pageIds),
+      threads,
     };
   }
   return searchThreadsViaApp(request);
