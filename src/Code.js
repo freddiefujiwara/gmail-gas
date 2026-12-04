@@ -384,6 +384,13 @@ function textCell(value) {
 // script property; nothing about the home server is in this repository.
 const ZE_ATTEMPT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+// The base64url confirmation MAC may start with '-' or '_'. Keep existing
+// valid attempt IDs unchanged, but use a safe ID for the transport and log.
+// The original proof is still validated against the signed draft.
+function sendAttemptId(route, proof) {
+  return route === 'ze' && !ZE_ATTEMPT_PATTERN.test(proof) ? 'z-' + proof : proof;
+}
+
 function zeSettings() {
   const props = PropertiesService.getScriptProperties();
   const token = props.getProperty('ZE_TOKEN');
@@ -486,6 +493,7 @@ function threadHeadersOf(message) {
 }
 
 function dispatchCompose(draft, proof, settings, config, deadline) {
+  const attempt = sendAttemptId(draft.route, proof);
   const unknown = { ok: false, error: 'delivery_unconfirmed' };
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(1500)) return { ok: false, error: 'busy' };
@@ -499,25 +507,25 @@ function dispatchCompose(draft, proof, settings, config, deadline) {
       const matching = sheet.getRange(2, 2, last - 1, 1)
         .createTextFinder(fingerprint).matchEntireCell(true).matchCase(true).findAll();
       for (const match of matching) {
-        const [previousProof, , timestamp, , , , state] = sheet.getRange(match.getRow(), 1, 1, SEND_LOG_COLUMNS.length).getValues()[0];
+        const [previousAttempt, , timestamp, , , , state] = sheet.getRange(match.getRow(), 1, 1, SEND_LOG_COLUMNS.length).getValues()[0];
         // A prior ambiguous attempt is never silently retried, even with a new proof.
         if (state !== 'sent') return unknown;
-        if (previousProof === proof || now - new Date(timestamp).getTime() < SEND_DUPLICATE_WINDOW_MS) {
+        if (previousAttempt === attempt || now - new Date(timestamp).getTime() < SEND_DUPLICATE_WINDOW_MS) {
           return { ok: true, mode: 'send', sent: true, duplicate: true };
         }
       }
     }
     const row = last + 1;
-    sheet.appendRow([proof, fingerprint, new Date(now), 'compose', textCell(draft.to), textCell(draft.subject), 'pending']);
+    sheet.appendRow([attempt, fingerprint, new Date(now), 'compose', textCell(draft.to), textCell(draft.subject), 'pending']);
     // Reserve durably before calling Gmail; a crash leaves a conservative refusal.
     SpreadsheetApp.flush();
     let state = 'sent';
     if (draft.route === 'ze') {
-      stageZePayload(proof, {
+      stageZePayload(attempt, {
         from: draft.from, to: draft.to, cc: draft.cc, subject: draft.subject, message: draft.message,
         inReplyTo: '', references: '',
       });
-      state = callZeSend(proof);
+      state = callZeSend(attempt);
     } else {
       try {
         if (draft.cc) GmailApp.sendEmail(draft.to, draft.subject, draft.message, { cc: draft.cc });
@@ -527,13 +535,13 @@ function dispatchCompose(draft, proof, settings, config, deadline) {
       }
     }
     try {
-      if (sheet.getRange(row, 1).getValues()[0]?.[0] !== proof) return unknown;
+      if (sheet.getRange(row, 1).getValues()[0]?.[0] !== attempt) return unknown;
       sheet.getRange(row, SEND_LOG_COLUMNS.length).setValue(state);
       SpreadsheetApp.flush();
     } catch {
       return unknown;
     }
-    if (state === 'pending') return { ok: true, mode: 'send', sent: 'pending', attempt: proof };
+    if (state === 'pending') return { ok: true, mode: 'send', sent: 'pending', attempt };
     if (state === 'failed') return { ok: false, error: 'delivery_failed' };
     return state === 'sent' ? { ok: true, mode: 'send', sent: true } : unknown;
   } finally {
@@ -654,6 +662,7 @@ function replySignature(mode, deadline, sessionToken, draft, target, secret) {
 }
 
 function dispatchReply(draft, target, proof, settings, config, deadline) {
+  const attempt = sendAttemptId(draft.route, proof);
   const unknown = { ok: false, error: 'delivery_unconfirmed' };
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(1500)) return { ok: false, error: 'busy' };
@@ -667,26 +676,26 @@ function dispatchReply(draft, target, proof, settings, config, deadline) {
       const matching = sheet.getRange(2, 2, last - 1, 1)
         .createTextFinder(fingerprint).matchEntireCell(true).matchCase(true).findAll();
       for (const match of matching) {
-        const [previousProof, , timestamp, , , , state] = sheet.getRange(match.getRow(), 1, 1, SEND_LOG_COLUMNS.length).getValues()[0];
+        const [previousAttempt, , timestamp, , , , state] = sheet.getRange(match.getRow(), 1, 1, SEND_LOG_COLUMNS.length).getValues()[0];
         // A prior ambiguous attempt is never silently retried, even with a new proof.
         if (state !== 'sent') return unknown;
-        if (previousProof === proof || now - new Date(timestamp).getTime() < SEND_DUPLICATE_WINDOW_MS) {
+        if (previousAttempt === attempt || now - new Date(timestamp).getTime() < SEND_DUPLICATE_WINDOW_MS) {
           return { ok: true, mode: 'send', sent: true, duplicate: true };
         }
       }
     }
     const row = last + 1;
-    sheet.appendRow([proof, fingerprint, new Date(now), 'reply', textCell(target.to), textCell(target.subject), 'pending']);
+    sheet.appendRow([attempt, fingerprint, new Date(now), 'reply', textCell(target.to), textCell(target.subject), 'pending']);
     // Reserve durably before calling Gmail; a crash leaves a conservative refusal.
     SpreadsheetApp.flush();
     let state = 'sent';
     if (draft.route === 'ze') {
       const headers = threadHeadersOf(target.message);
-      stageZePayload(proof, {
+      stageZePayload(attempt, {
         from: draft.from, to: target.to, cc: draft.cc, subject: target.subject, message: draft.message,
         inReplyTo: headers.inReplyTo, references: headers.references,
       });
-      state = callZeSend(proof);
+      state = callZeSend(attempt);
     } else {
       try {
         if (draft.cc) target.message.reply(draft.message, { cc: draft.cc });
@@ -696,13 +705,13 @@ function dispatchReply(draft, target, proof, settings, config, deadline) {
       }
     }
     try {
-      if (sheet.getRange(row, 1).getValues()[0]?.[0] !== proof) return unknown;
+      if (sheet.getRange(row, 1).getValues()[0]?.[0] !== attempt) return unknown;
       sheet.getRange(row, SEND_LOG_COLUMNS.length).setValue(state);
       SpreadsheetApp.flush();
     } catch {
       return unknown;
     }
-    if (state === 'pending') return { ok: true, mode: 'send', sent: 'pending', attempt: proof };
+    if (state === 'pending') return { ok: true, mode: 'send', sent: 'pending', attempt };
     if (state === 'failed') return { ok: false, error: 'delivery_failed' };
     return state === 'sent' ? { ok: true, mode: 'send', sent: true } : unknown;
   } finally {
