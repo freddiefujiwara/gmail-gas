@@ -1448,7 +1448,7 @@ describe('list cache (spreadsheet-warmed views)', () => {
     const many = Array.from({ length: 30 }, (_, i) =>
       fakeThread('t' + i, new Date(Date.UTC(2026, 10, 28, i)).toISOString()));
     const { app, search, sessionToken } = cacheApp(many);
-    expect(app.refreshListCache()).toEqual({ ok: true, rows: 12 });
+    expect(app.refreshListCache()).toEqual({ ok: true, rows: 6 });
     search.mockClear();
     const page1 = app.post({ action: 'search_threads', sessionToken, query: '', page: 1 });
     expect(search).not.toHaveBeenCalled();
@@ -1464,7 +1464,7 @@ describe('list cache (spreadsheet-warmed views)', () => {
   it('falls back to the live search when the cache is stale', () => {
     const { app, search, sessionToken, sheet } = cacheApp(threads());
     sheet.rows.push(['view', 'page', 'refreshed_at', 'payload'],
-      ['in:anywhere -in:spam -in:trash', 0, now - 11 * 60 * 1000,
+      ['in:anywhere -in:spam -in:trash', 0, now - 16 * 60 * 1000,
         JSON.stringify({ threads: [], hasMore: false })]);
     const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
     expect(search).toHaveBeenCalled();
@@ -1485,7 +1485,7 @@ describe('list cache (spreadsheet-warmed views)', () => {
     expect(other.cached).toBeUndefined();
   });
 
-  it('installs exactly one five-minute refresh trigger', () => {
+  it('installs exactly one ten-minute refresh trigger', () => {
     const deleted = [];
     const created = [];
     const app = fixture({
@@ -1502,6 +1502,6 @@ describe('list cache (spreadsheet-warmed views)', () => {
     });
     app.installListCacheTrigger();
     expect(deleted).toEqual(['refreshListCache']);
-    expect(created).toEqual([['refreshListCache', 5]]);
+    expect(created).toEqual([['refreshListCache', 10]]);
   });
 });

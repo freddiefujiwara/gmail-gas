@@ -933,7 +933,7 @@ const LIST_CACHE_VIEWS = [
   'has:attachment',
 ];
 const LIST_CACHE_PAGES = 10;
-const LIST_CACHE_TTL_MS = 10 * 60 * 1000;
+const LIST_CACHE_TTL_MS = 15 * 60 * 1000;
 
 function listCacheSheet(create) {
   try {
@@ -985,13 +985,18 @@ function readListCache(query, page, now) {
 }
 
 // Runs from a time-driven trigger (see installListCacheTrigger).
-// One live page costs tens of seconds and an Apps Script execution
-// is capped at 6 minutes, so a run refreshes page 0 of every view
-// first (that is what opening the list reads), then keeps filling
-// deeper pages in rotation while the time budget lasts. Pages a run
-// does not reach keep their previous rows and age out on the read
-// side; a failed page-0 refresh leaves the whole cache untouched.
+// A run refreshes page 0 of every view first (that is what opening
+// the list reads), then fills at most LIST_CACHE_DEEP_PER_RUN deeper
+// pages in rotation. The caps are about the daily UrlFetch quota
+// (20,000 calls/day for a consumer account): one API page costs a
+// list call plus a batch metadata call, and the first version of
+// this refresh — up to 40 pages every 5 minutes — exhausted the
+// quota within hours on 2026-12-05, taking the live search down
+// with it. Pages a run does not reach keep their previous rows and
+// age out on the read side; a failed page-0 refresh leaves the
+// whole cache untouched.
 const LIST_CACHE_REFRESH_BUDGET_MS = 4 * 60 * 1000;
+const LIST_CACHE_DEEP_PER_RUN = 2;
 const LIST_CACHE_CURSOR_KEY = 'LIST_CACHE_CURSOR';
 
 function refreshListCache() {
@@ -1022,7 +1027,8 @@ function refreshListCache() {
     const props = PropertiesService.getScriptProperties();
     let cursor = Math.max(0, parseInt(props.getProperty(LIST_CACHE_CURSOR_KEY), 10) || 0) % deep.length;
     let lastAttempted = -1;
-    for (let steps = 0; steps < deep.length; steps++) {
+    let filled = 0;
+    for (let steps = 0; steps < deep.length && filled < LIST_CACHE_DEEP_PER_RUN; steps++) {
       if (Date.now() - startedAt >= LIST_CACHE_REFRESH_BUDGET_MS) break;
       const index = (cursor + steps) % deep.length;
       const [view, page] = deep[index];
@@ -1031,6 +1037,7 @@ function refreshListCache() {
       lastAttempted = index;
       if (!result.ok) break;
       put(view, page, result);
+      filled++;
       if (!result.hasMore) exhausted.add(view);
     }
     if (lastAttempted >= 0) {
@@ -1058,7 +1065,7 @@ function installListCacheTrigger() {
   for (const trigger of ScriptApp.getProjectTriggers()) {
     if (trigger.getHandlerFunction() === 'refreshListCache') ScriptApp.deleteTrigger(trigger);
   }
-  ScriptApp.newTrigger('refreshListCache').timeBased().everyMinutes(5).create();
+  ScriptApp.newTrigger('refreshListCache').timeBased().everyMinutes(10).create();
 }
 
 function searchThreads(body) {
