@@ -865,9 +865,21 @@ function apiThreadSummary(data) {
   };
 }
 
+const API_BATCH_URL = 'https://gmail.googleapis.com/batch';
+const API_BATCH_BOUNDARY = 'gmail_gas_batch_boundary';
+
 // Keep the batch on the fast path. If it throws, every row can fall
 // back to GmailApp; HTTP failures in a batch are handled per row.
+// The whole page goes in ONE UrlFetch call to the Gmail API batch
+// endpoint: fetchAll counts every sub-request against the
+// account-wide UrlFetch daily quota (20,000/day, shared by every
+// script on the account), the batch endpoint counts once. A
+// batch-level failure falls back to the per-thread fetchAll.
 function fetchThreadMetadata(ids) {
+  return fetchThreadMetadataBatch(ids) || fetchThreadMetadataEach(ids);
+}
+
+function fetchThreadMetadataEach(ids) {
   try {
     const token = ScriptApp.getOAuthToken();
     return UrlFetchApp.fetchAll(ids.map(id => ({
@@ -878,6 +890,59 @@ function fetchThreadMetadata(ids) {
   } catch {
     return [];
   }
+}
+
+function fetchThreadMetadataBatch(ids) {
+  try {
+    const token = ScriptApp.getOAuthToken();
+    const parts = ids.map((id, index) =>
+      '--' + API_BATCH_BOUNDARY + '\r\n' +
+      'Content-Type: application/http\r\n' +
+      'Content-ID: <item' + index + '>\r\n\r\n' +
+      'GET /gmail/v1/users/me/threads/' + encodeURIComponent(id) + THREAD_SUMMARY_QUERY + ' HTTP/1.1\r\n' +
+      'Host: gmail.googleapis.com\r\n\r\n');
+    const response = UrlFetchApp.fetch(API_BATCH_URL, {
+      method: 'post',
+      headers: { Authorization: 'Bearer ' + token },
+      contentType: 'multipart/mixed; boundary=' + API_BATCH_BOUNDARY,
+      payload: parts.join('') + '--' + API_BATCH_BOUNDARY + '--\r\n',
+      muteHttpExceptions: true,
+    });
+    if (response.getResponseCode() !== 200) return null;
+    return parseBatchResponse(response, ids.length);
+  } catch {
+    return null;
+  }
+}
+
+// Splits a multipart batch response into per-request stubs with the
+// same shape readThreadMetadata consumes. Parts are matched by the
+// Content-ID echoed from the request; a part that cannot be parsed
+// stays undefined, which the caller treats as a per-row failure.
+function parseBatchResponse(response, count) {
+  const headers = response.getHeaders() || {};
+  const contentType = String(headers['Content-Type'] || headers['content-type'] || '');
+  const boundaryMatch = contentType.match(/boundary="?([^";]+)"?/);
+  if (!boundaryMatch) return null;
+  const segments = String(response.getContentText() || '').split('--' + boundaryMatch[1]);
+  const results = new Array(count).fill(undefined);
+  let found = 0;
+  for (const segment of segments) {
+    const idMatch = segment.match(/Content-ID:\s*<response-item(\d+)>/i);
+    const statusMatch = segment.match(/HTTP\/1\.1 (\d{3})/);
+    if (!idMatch || !statusMatch) continue;
+    const index = Number(idMatch[1]);
+    if (index >= count) continue;
+    const bodyStart = segment.indexOf('\r\n\r\n', statusMatch.index);
+    const body = bodyStart < 0 ? '' : segment.slice(bodyStart + 4).replace(/\s+$/, '');
+    const code = Number(statusMatch[1]);
+    results[index] = {
+      getResponseCode: () => code,
+      getContentText: () => body,
+    };
+    found++;
+  }
+  return found > 0 ? results : null;
 }
 
 function readThreadMetadata(response, threadId) {
@@ -919,163 +984,72 @@ function threadSummaries(ids) {
 }
 
 
-const LIST_CACHE_SHEET = 'list_cache';
-const LIST_CACHE_COLUMNS = ['view', 'page', 'refreshed_at', 'payload'];
-// The four views the /gmail chips offer, as normalized search queries.
-// A time-driven trigger refreshes them into the bound spreadsheet so
-// the list opens from the sheet instead of paying the live search
-// cost (measured at 20-36s) on every open. Any other query, a stale
-// cache, and an explicit fresh request all stay on the live path.
+// The four views the /gmail chips offer, as normalized search
+// queries. They are cached lazily in CacheService for 10 minutes:
+// the first search after expiry pays the live fetch and stores the
+// page; repeats within the TTL are free, and nothing is fetched
+// while nobody is looking. There is deliberately no background
+// refresh — the previous design warmed a spreadsheet cache from a
+// time-driven trigger around the clock and, on 2026-12-05,
+// exhausted the account-wide UrlFetch daily quota (20,000 calls,
+// shared by every script on the account), even though the cache
+// barely beat the live API path (both are bounded below by the
+// /exec round trip). Any other query stays on the live path, and
+// an explicit fresh request bypasses the read and re-stores.
 const LIST_CACHE_VIEWS = [
   'in:anywhere -in:spam -in:trash',
   'in:inbox',
   'is:unread',
   'has:attachment',
 ];
-const LIST_CACHE_PAGES = 10;
-const LIST_CACHE_TTL_MS = 15 * 60 * 1000;
+const LIST_CACHE_TTL_SECONDS = 600;
 
-function listCacheSheet(create) {
+function listCacheKey(query, page) {
+  return 'list:' + page + ':' + query;
+}
+
+function readListCache(query, page) {
   try {
-    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-    if (!spreadsheet) return null;
-    let sheet = spreadsheet.getSheetByName(LIST_CACHE_SHEET);
-    if (!sheet) {
-      if (!create) return null;
-      sheet = spreadsheet.insertSheet(LIST_CACHE_SHEET);
-    }
-    if (sheet.getLastRow() === 0) {
-      if (!create) return null;
-      sheet.appendRow(LIST_CACHE_COLUMNS);
-    } else {
-      const columns = sheet.getRange(1, 1, 1, LIST_CACHE_COLUMNS.length).getValues()[0];
-      if (!LIST_CACHE_COLUMNS.every((name, i) => columns[i] === name)) return null;
-    }
-    return sheet;
+    const raw = CacheService.getScriptCache().get(listCacheKey(query, page));
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || !Array.isArray(data.threads) || !Number.isFinite(data.at)) return null;
+    return {
+      ok: true,
+      page,
+      pageSize: SEARCH_PAGE_SIZE,
+      hasMore: data.hasMore === true,
+      threads: data.threads,
+      cached: true,
+      cachedAt: new Date(data.at).toISOString(),
+    };
   } catch {
     return null;
   }
 }
 
-function readListCache(query, page, now) {
-  const sheet = listCacheSheet(false);
-  if (!sheet || sheet.getLastRow() < 2) return null;
-  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, LIST_CACHE_COLUMNS.length).getValues();
-  for (const row of rows) {
-    if (row[0] !== query || Number(row[1]) !== page) continue;
-    const refreshedAt = Number(row[2]);
-    if (!Number.isFinite(refreshedAt) || now - refreshedAt > LIST_CACHE_TTL_MS) return null;
-    try {
-      const payload = JSON.parse(String(row[3]));
-      if (!payload || !Array.isArray(payload.threads)) return null;
-      return {
-        ok: true,
-        page,
-        pageSize: SEARCH_PAGE_SIZE,
-        hasMore: payload.hasMore === true,
-        threads: payload.threads,
-        cached: true,
-        cachedAt: new Date(refreshedAt).toISOString(),
-      };
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-// Runs from a time-driven trigger (see installListCacheTrigger).
-// A run refreshes page 0 of every view first (that is what opening
-// the list reads), then fills at most LIST_CACHE_DEEP_PER_RUN deeper
-// pages in rotation. The caps are about the daily UrlFetch quota
-// (20,000 calls/day for a consumer account): one API page costs a
-// list call plus a batch metadata call, and the first version of
-// this refresh — up to 40 pages every 5 minutes — exhausted the
-// quota within hours on 2026-12-05, taking the live search down
-// with it. Pages a run does not reach keep their previous rows and
-// age out on the read side; a failed page-0 refresh leaves the
-// whole cache untouched.
-const LIST_CACHE_REFRESH_BUDGET_MS = 4 * 60 * 1000;
-const LIST_CACHE_DEEP_PER_RUN = 2;
-const LIST_CACHE_CURSOR_KEY = 'LIST_CACHE_CURSOR';
-
-function refreshListCache() {
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(30 * 1000)) return { ok: false, error: 'locked' };
+function writeListCache(query, page, result) {
   try {
-    const sheet = listCacheSheet(true);
-    if (!sheet) return { ok: false, error: 'cache_unavailable' };
-    const startedAt = Date.now();
-    const updated = new Map();
-    if (sheet.getLastRow() >= 2) {
-      const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, LIST_CACHE_COLUMNS.length).getValues();
-      for (const row of rows) updated.set(row[0] + '\n' + Number(row[1]), row);
-    }
-    const put = (view, page, result) => updated.set(view + '\n' + page,
-      [view, page, startedAt, JSON.stringify({ threads: result.threads, hasMore: result.hasMore })]);
-    const exhausted = new Set();
-    for (const view of LIST_CACHE_VIEWS) {
-      const result = liveSearchThreads({ query: view, page: 0 });
-      if (!result.ok) return { ok: false, error: 'refresh_failed' };
-      put(view, 0, result);
-      if (!result.hasMore) exhausted.add(view);
-    }
-    const deep = [];
-    for (const view of LIST_CACHE_VIEWS) {
-      for (let page = 1; page < LIST_CACHE_PAGES; page++) deep.push([view, page]);
-    }
-    const props = PropertiesService.getScriptProperties();
-    let cursor = Math.max(0, parseInt(props.getProperty(LIST_CACHE_CURSOR_KEY), 10) || 0) % deep.length;
-    let lastAttempted = -1;
-    let filled = 0;
-    for (let steps = 0; steps < deep.length && filled < LIST_CACHE_DEEP_PER_RUN; steps++) {
-      if (Date.now() - startedAt >= LIST_CACHE_REFRESH_BUDGET_MS) break;
-      const index = (cursor + steps) % deep.length;
-      const [view, page] = deep[index];
-      if (exhausted.has(view)) continue;
-      const result = liveSearchThreads({ query: view, page });
-      lastAttempted = index;
-      if (!result.ok) break;
-      put(view, page, result);
-      filled++;
-      if (!result.hasMore) exhausted.add(view);
-    }
-    if (lastAttempted >= 0) {
-      props.setProperty(LIST_CACHE_CURSOR_KEY, String((lastAttempted + 1) % deep.length));
-    }
-    const rows = [LIST_CACHE_COLUMNS];
-    for (const view of LIST_CACHE_VIEWS) {
-      for (let page = 0; page < LIST_CACHE_PAGES; page++) {
-        const row = updated.get(view + '\n' + page);
-        if (row) rows.push(row);
-      }
-    }
-    sheet.clear();
-    sheet.getRange(1, 1, rows.length, LIST_CACHE_COLUMNS.length).setValues(rows);
-    SpreadsheetApp.flush();
-    return { ok: true, rows: rows.length - 1 };
-  } finally {
-    lock.releaseLock();
+    CacheService.getScriptCache().put(
+      listCacheKey(query, page),
+      JSON.stringify({ at: Date.now(), hasMore: result.hasMore, threads: result.threads }),
+      LIST_CACHE_TTL_SECONDS);
+  } catch {
+    // The cache is best-effort; a failed put changes nothing.
   }
-}
-
-// One-time setup per Apps Script project (production and staging):
-// run this from the editor once, and the cache stays warm.
-function installListCacheTrigger() {
-  for (const trigger of ScriptApp.getProjectTriggers()) {
-    if (trigger.getHandlerFunction() === 'refreshListCache') ScriptApp.deleteTrigger(trigger);
-  }
-  ScriptApp.newTrigger('refreshListCache').timeBased().everyMinutes(10).create();
 }
 
 function searchThreads(body) {
   const request = searchRequest(body);
   if (!request) return { ok: false, error: 'invalid_query' };
-  if (body.fresh !== true && LIST_CACHE_VIEWS.includes(request.query)) {
-    const cached = readListCache(request.query, request.page, Date.now());
+  const cacheable = LIST_CACHE_VIEWS.includes(request.query);
+  if (cacheable && body.fresh !== true) {
+    const cached = readListCache(request.query, request.page);
     if (cached) return cached;
   }
-  return liveSearchThreads(request);
+  const result = liveSearchThreads(request);
+  if (cacheable && result.ok) writeListCache(request.query, request.page, result);
+  return result;
 }
 
 function liveSearchThreads(request) {
