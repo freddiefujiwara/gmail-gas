@@ -798,7 +798,7 @@ describe('mail search and thread detail (read-only)', () => {
     const result = app.post({ action: 'search_threads', sessionToken, query: '  ', page: 0 });
     expect(search).toHaveBeenCalledExactlyOnceWith('in:anywhere -in:spam -in:trash', 0, 200);
     expect(result).toEqual({
-      ok: true, page: 0, pageSize: 25, hasMore: false,
+      ok: true, page: 0, pageSize: 10, hasMore: false,
       threads: [{
         threadId: 'thread1', subject: '件名 aaa111', from: 'Sender <s@example.test>',
         date: '2026-11-28T12:00:00.000Z', snippet: '新しい 本文です',
@@ -811,7 +811,7 @@ describe('mail search and thread detail (read-only)', () => {
     const { app, search, sessionToken } = searchApp([]);
     const result = app.post({ action: 'search_threads', sessionToken, query: 'from:boss@example.test', page: 2 });
     expect(search).toHaveBeenCalledExactlyOnceWith('from:boss@example.test', 0, 200);
-    expect(result).toEqual({ ok: true, page: 2, pageSize: 25, hasMore: false, threads: [] });
+    expect(result).toEqual({ ok: true, page: 2, pageSize: 10, hasMore: false, threads: [] });
   });
 
   it('orders threads by their newest message, not by the search order', () => {
@@ -834,11 +834,14 @@ describe('mail search and thread detail (read-only)', () => {
     const { app, sessionToken } = searchApp(threads);
     const page0 = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
     expect(page0.threads.map(t => t.threadId)).toEqual(
-      Array.from({ length: 25 }, (_, i) => 't' + (29 - i)));
+      Array.from({ length: 10 }, (_, i) => 't' + (29 - i)));
     expect(page0.hasMore).toBe(true);
     const page1 = app.post({ action: 'search_threads', sessionToken, query: '', page: 1 });
-    expect(page1.threads.map(t => t.threadId)).toEqual(['t4', 't3', 't2', 't1', 't0']);
-    expect(page1.hasMore).toBe(false);
+    expect(page1.threads.map(t => t.threadId)).toEqual(Array.from({ length: 10 }, (_, i) => 't' + (19 - i)));
+    expect(page1.hasMore).toBe(true);
+    const page2 = app.post({ action: 'search_threads', sessionToken, query: '', page: 2 });
+    expect(page2.threads.map(t => t.threadId)).toEqual(Array.from({ length: 10 }, (_, i) => 't' + (9 - i)));
+    expect(page2.hasMore).toBe(false);
   });
 
   it('surfaces an active thread buried past the first page of the search order', () => {
@@ -852,7 +855,7 @@ describe('mail search and thread detail (read-only)', () => {
     const { app, sessionToken } = searchApp([...threads, active]);
     const page0 = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
     expect(page0.threads[0].threadId).toBe('active');
-    expect(page0.threads).toHaveLength(25);
+    expect(page0.threads).toHaveLength(10);
   });
 
   const jwksResponse = () => ({
@@ -948,7 +951,10 @@ describe('mail search and thread detail (read-only)', () => {
     expect(listCall[1].headers.Authorization).toBe('Bearer test-token');
     expect(new URL(listCall[0]).searchParams.get('q')).toBe('in:anywhere -in:spam -in:trash');
     const threadCall = app.fetch.mock.calls.find(([url]) => String(url).includes('/threads/'));
-    expect(threadCall[0]).toContain('format=metadata');
+    const params = new URL(threadCall[0]).searchParams;
+    expect(params.get('format')).toBe('metadata');
+    expect(params.getAll('metadataHeaders')).toEqual(['Subject', 'From']);
+    expect(params.get('fields')).toBe('id,messages(internalDate,labelIds,snippet,payload(headers(name,value),parts(filename)))');
   });
 
   it('pages through the API stream until the requested page is filled', () => {
@@ -959,9 +965,12 @@ describe('mail search and thread detail (read-only)', () => {
       ...(token ? { nextPageToken: token } : {}),
     } });
     const { app, sessionToken } = apiApp(
-      [pageOf(ids.slice(0, 30), 'tok2'), pageOf(ids.slice(30))], threadPayloads);
+      [pageOf(ids.slice(0, 15), 'tok2'), pageOf(ids.slice(15))], threadPayloads);
     const result = app.post({ action: 'search_threads', sessionToken, query: 'x', page: 1 });
-    expect(result.threads.map(t => t.threadId)).toEqual(ids.slice(25, 50));
+    expect(result.threads.map(t => t.threadId)).toEqual(ids.slice(10, 20));
+    const summaryCalls = app.fetch.mock.calls.filter(([url]) => String(url).includes('/threads/'));
+    expect(summaryCalls).toHaveLength(10);
+    expect(summaryCalls.map(([url]) => new URL(url).pathname.split('/').at(-1))).toEqual(ids.slice(10, 20));
     expect(result.hasMore).toBe(true);
     const listCalls = app.fetch.mock.calls.filter(([url]) => String(url).includes('/messages?'));
     expect(listCalls).toHaveLength(2);
@@ -971,7 +980,7 @@ describe('mail search and thread detail (read-only)', () => {
   it('stops paging the API at the page cap and still reports hasMore', () => {
     const threadPayloads = {};
     const listPages = [0, 1, 2].map(p => ({ body: {
-      messages: Array.from({ length: 10 }, (_, i) => {
+      messages: Array.from({ length: 4 }, (_, i) => {
         const id = 'p' + p + 't' + i;
         threadPayloads[id] = singleMeta(id);
         return { id: 'm-' + id, threadId: id };
@@ -980,7 +989,7 @@ describe('mail search and thread detail (read-only)', () => {
     } }));
     const { app, sessionToken } = apiApp(listPages, threadPayloads);
     const result = app.post({ action: 'search_threads', sessionToken, query: 'x', page: 0 });
-    expect(result.threads).toHaveLength(25);
+    expect(result.threads).toHaveLength(10);
     expect(result.hasMore).toBe(true);
     const listCalls = app.fetch.mock.calls.filter(([url]) => String(url).includes('/messages?'));
     expect(listCalls).toHaveLength(3);
@@ -1087,12 +1096,12 @@ describe('mail search and thread detail (read-only)', () => {
   });
 
   it('reports hasMore when more threads remain beyond the page', () => {
-    const threads = Array.from({ length: 30 }, (_, i) =>
+    const threads = Array.from({ length: 15 }, (_, i) =>
       fakeThread('t' + i, '件名 ' + i, fakeMessage('m' + i, '2026-11-28T12:00:00Z')));
     const { app, sessionToken } = searchApp(threads);
     const result = app.post({ action: 'search_threads', sessionToken, query: 'x', page: 0 });
     expect(result.hasMore).toBe(true);
-    expect(result.threads).toHaveLength(25);
+    expect(result.threads).toHaveLength(10);
     const lastPage = app.post({ action: 'search_threads', sessionToken, query: 'x', page: 1 });
     expect(lastPage.hasMore).toBe(false);
     expect(lastPage.threads).toHaveLength(5);

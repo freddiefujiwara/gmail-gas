@@ -566,7 +566,8 @@ const DETAIL_BODY_LIMIT = 100000;
 const DETAIL_ACTIONS = ['message_detail', 'prepare_reply', 'confirm_reply'];
 const READ_ACTIONS = ['search_threads', 'thread_detail'];
 const SHARE_ACTIONS = ['validate_share', 'issue_share_link'];
-const SEARCH_PAGE_SIZE = 25;
+// Cap concurrent thread reads so a full list page has less work to finish.
+const SEARCH_PAGE_SIZE = 10;
 const SEARCH_WINDOW_SIZE = 200;
 const SEARCH_FETCH_LIMIT = 500;
 const SEARCH_MAX_PAGE = 100;
@@ -825,6 +826,8 @@ function apiThreadOrder(query, pageStart) {
 }
 
 const API_THREADS_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/threads/';
+const THREAD_SUMMARY_QUERY = '?format=metadata&metadataHeaders=Subject&metadataHeaders=From' +
+  '&fields=' + encodeURIComponent('id,messages(internalDate,labelIds,snippet,payload(headers(name,value),parts(filename)))');
 
 function apiHeader(message, name) {
   for (const header of message?.payload?.headers || []) {
@@ -859,7 +862,7 @@ function fetchThreadMetadata(ids) {
   try {
     const token = ScriptApp.getOAuthToken();
     return UrlFetchApp.fetchAll(ids.map(id => ({
-      url: API_THREADS_URL + encodeURIComponent(id) + '?format=metadata',
+      url: API_THREADS_URL + encodeURIComponent(id) + THREAD_SUMMARY_QUERY,
       headers: { Authorization: 'Bearer ' + token },
       muteHttpExceptions: true,
     })));
