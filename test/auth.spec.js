@@ -1444,6 +1444,23 @@ describe('list cache (spreadsheet-warmed views)', () => {
     expect(search).not.toHaveBeenCalled();
   });
 
+  it('fills deeper pages after page 0 and serves them from the cache', () => {
+    const many = Array.from({ length: 30 }, (_, i) =>
+      fakeThread('t' + i, new Date(Date.UTC(2026, 10, 28, i)).toISOString()));
+    const { app, search, sessionToken } = cacheApp(many);
+    expect(app.refreshListCache()).toEqual({ ok: true, rows: 12 });
+    search.mockClear();
+    const page1 = app.post({ action: 'search_threads', sessionToken, query: '', page: 1 });
+    expect(search).not.toHaveBeenCalled();
+    expect(page1.cached).toBe(true);
+    expect(page1.threads.map(x => x.threadId)).toEqual(
+      Array.from({ length: 10 }, (_, i) => 't' + (19 - i)));
+    expect(page1.hasMore).toBe(true);
+    const page2 = app.post({ action: 'search_threads', sessionToken, query: '', page: 2 });
+    expect(page2.cached).toBe(true);
+    expect(page2.hasMore).toBe(false);
+  });
+
   it('falls back to the live search when the cache is stale', () => {
     const { app, search, sessionToken, sheet } = cacheApp(threads());
     sheet.rows.push(['view', 'page', 'refreshed_at', 'payload'],
