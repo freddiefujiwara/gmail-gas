@@ -1411,11 +1411,15 @@ describe('list cache (spreadsheet-warmed views)', () => {
     const spreadsheet = {
       getSheetByName: name => (name === 'list_cache' && sheet.rows.length >= 0 ? sheet : null),
       insertSheet: () => sheet,
+      getId: () => 'bound-fixture-sheet',
     };
     const search = vi.fn((_query, start, max) => threads.slice(start, start + max));
     const app = fixture({
       GmailApp: { search },
-      SpreadsheetApp: { getActiveSpreadsheet: () => spreadsheet, flush: vi.fn() },
+      SpreadsheetApp: { getActiveSpreadsheet: () => spreadsheet, openById: id => {
+        expect(id).toBe('bound-fixture-sheet');
+        return spreadsheet;
+      }, flush: vi.fn() },
       LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
     });
     const { sessionToken } = app.login(idToken({}));
@@ -1430,6 +1434,7 @@ describe('list cache (spreadsheet-warmed views)', () => {
   it('serves a chip view from the warmed cache without searching again', () => {
     const { app, search, sessionToken, sheet } = cacheApp(threads());
     expect(app.refreshListCache()).toEqual({ ok: true, rows: 4 });
+    expect(app.properties.LIST_CACHE_SPREADSHEET_ID).toBe('bound-fixture-sheet');
     expect(sheet.rows[0]).toEqual(['view', 'page', 'refreshed_at', 'payload']);
     expect(sheet.rows).toHaveLength(5);
     search.mockClear();
@@ -1463,6 +1468,7 @@ describe('list cache (spreadsheet-warmed views)', () => {
 
   it('falls back to the live search when the cache is stale', () => {
     const { app, search, sessionToken, sheet } = cacheApp(threads());
+    app.properties.LIST_CACHE_SPREADSHEET_ID = 'bound-fixture-sheet';
     sheet.rows.push(['view', 'page', 'refreshed_at', 'payload'],
       ['in:anywhere -in:spam -in:trash', 0, now - 11 * 60 * 1000,
         JSON.stringify({ threads: [], hasMore: false })]);
@@ -1483,6 +1489,34 @@ describe('list cache (spreadsheet-warmed views)', () => {
     const other = app.post({ action: 'search_threads', sessionToken, query: 'from:boss@example.test', page: 0 });
     expect(search).toHaveBeenCalled();
     expect(other.cached).toBeUndefined();
+  });
+
+  it('uses the configured spreadsheet in web app requests without holding the send lock during search', () => {
+    const sheet = fakeCacheSheet();
+    const openById = vi.fn(() => ({ getSheetByName: () => sheet }));
+    let locked = false;
+    let searchedWhileLocked = false;
+    const search = vi.fn(() => { searchedWhileLocked ||= locked; return threads(); });
+    sheet.clear = vi.fn(sheet.clear);
+    const app = fixture({
+      GmailApp: { search },
+      SpreadsheetApp: { openById, flush: vi.fn() },
+      LockService: { getScriptLock: () => ({
+        tryLock: () => { if (locked) return false; locked = true; return true; },
+        releaseLock: () => { locked = false; },
+      }) },
+    });
+    app.properties.LIST_CACHE_SPREADSHEET_ID = 'private-test-sheet';
+    expect(app.refreshListCache()).toEqual({ ok: true, rows: 4 });
+    expect(searchedWhileLocked).toBe(false);
+    expect(sheet.clear).not.toHaveBeenCalled();
+    expect(openById).toHaveBeenCalledWith('private-test-sheet');
+    const { sessionToken } = app.login(idToken({}));
+    search.mockClear();
+    expect(app.post({ action: 'search_threads', sessionToken, query: '', page: 0 }))
+      .toMatchObject({ ok: true, cached: true });
+    expect(search).not.toHaveBeenCalled();
+    expect(app.post({ action: 'search_threads', query: '', page: 0 })).toEqual(denied);
   });
 
   it('installs exactly one five-minute refresh trigger', () => {
