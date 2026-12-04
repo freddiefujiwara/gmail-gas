@@ -55,7 +55,7 @@ function fixture(extra = {}) {
       setProperties: values => { for (const [key, value] of Object.entries(values)) properties[key] = String(value); },
     }) },
     CacheService: { getScriptCache: () => ({ get: key => cache.get(key) ?? null, put: (key, value) => cache.set(key, value) }) },
-    UrlFetchApp: { fetch },
+    UrlFetchApp: { fetch, fetchAll: requests => requests.map(request => fetch(request.url, request)) },
     ContentService: {
       MimeType: { JSON: 'JSON', RSS: 'RSS' },
       createTextOutput: text => ({ setMimeType: mime => mime === 'JSON' ? JSON.parse(text) : { mime, text } }),
@@ -855,18 +855,42 @@ describe('mail search and thread detail (read-only)', () => {
     expect(page0.threads).toHaveLength(25);
   });
 
-  function apiApp(threadsById, apiPages, getThreadById) {
+  const jwksResponse = () => ({
+    getResponseCode: () => 200,
+    getContentText: () => JSON.stringify({ keys: [jwk] }),
+    getHeaders: () => ({ 'Cache-Control': 'public, max-age=1000' }),
+  });
+
+  const metaMessage = (id, { from, subject, date, snippet, labels, parts } = {}) => ({
+    id,
+    internalDate: String(Date.parse(date || '2026-11-28T12:00:00Z')),
+    snippet: snippet ?? ('preview ' + id),
+    ...(labels ? { labelIds: labels } : {}),
+    payload: {
+      headers: [
+        ...(from ? [{ name: 'From', value: from }] : []),
+        ...(subject ? [{ name: 'Subject', value: subject }] : []),
+      ],
+      ...(parts ? { parts } : {}),
+    },
+  });
+
+  // listPages: payloads for messages.list, in call order.
+  // threadPayloads: threadId -> payload for threads.get ({ code } to fail).
+  function apiApp(listPages, threadPayloads, { appThreads = {}, failThreadsFetch = false } = {}) {
     const search = vi.fn(() => { throw new Error('GmailApp.search must not be used'); });
+    const getThreadById = vi.fn(id => appThreads[id] ?? null);
     const app = fixture({
-      GmailApp: { search, getThreadById: getThreadById || (id => threadsById[id] ?? null) },
+      GmailApp: { search, getThreadById },
       ScriptApp: { getOAuthToken: () => 'test-token' },
     });
     const { sessionToken } = app.login(idToken({}));
     app.fetch.mockClear();
-    let apiCallCount = 0;
+    let listCallCount = 0;
     app.fetch.mockImplementation(url => {
-      if (String(url).startsWith('https://gmail.googleapis.com/')) {
-        const payload = apiPages[Math.min(apiCallCount++, apiPages.length - 1)];
+      const text = String(url);
+      if (text.includes('/messages?')) {
+        const payload = listPages[Math.min(listCallCount++, listPages.length - 1)];
         if (payload.throw) throw new Error('api down');
         return {
           getResponseCode: () => payload.code ?? 200,
@@ -874,87 +898,128 @@ describe('mail search and thread detail (read-only)', () => {
           getHeaders: () => ({}),
         };
       }
-      return {
-        getResponseCode: () => 200,
-        getContentText: () => JSON.stringify({ keys: [jwk] }),
-        getHeaders: () => ({ 'Cache-Control': 'public, max-age=1000' }),
-      };
+      if (text.includes('/threads/')) {
+        if (failThreadsFetch) throw new Error('api down');
+        const id = decodeURIComponent(text.split('/threads/')[1].split('?')[0]);
+        const payload = threadPayloads[id];
+        return {
+          getResponseCode: () => payload?.code ?? 200,
+          getContentText: () => JSON.stringify(payload?.body ?? {}),
+          getHeaders: () => ({}),
+        };
+      }
+      return jwksResponse();
     });
-    return { app, search, sessionToken };
+    return { app, search, getThreadById, sessionToken };
   }
 
-  const apiThread = id => fakeThread(id, '件名 ' + id, fakeMessage('m-' + id, '2026-11-28T12:00:00Z'));
+  const metaThread = (id, messages) => ({ body: { id, messages } });
+  const singleMeta = id => metaThread(id, [metaMessage('m-' + id, {
+    from: id + '@example.test', subject: '件名 ' + id,
+  })]);
 
-  it('orders threads by the API message stream without calling GmailApp.search', () => {
-    const threadsById = { a: apiThread('a'), b: apiThread('b'), c: apiThread('c') };
-    const { app, search, sessionToken } = apiApp(threadsById, [{ body: { messages: [
+  it('orders threads by the API stream and builds summaries from metadata', () => {
+    const listPages = [{ body: { messages: [
       { id: 'm3', threadId: 'b' }, { id: 'm2', threadId: 'a' },
       { id: 'm1', threadId: 'b' }, { id: 'm0', threadId: 'c' },
-    ] } }]);
+    ] } }];
+    const threadPayloads = {
+      b: metaThread('b', [
+        metaMessage('b1', { from: 'b@example.test', subject: 'Bの件名', date: '2026-11-28T10:00:00Z' }),
+        metaMessage('b2', { from: 'B Sender <b@example.test>', date: '2026-11-28T18:00:00Z',
+          snippet: 'Tom &amp; Jerry', labels: ['UNREAD'], parts: [{ filename: 'a.pdf' }, {}] }),
+      ]),
+      a: singleMeta('a'),
+      c: singleMeta('c'),
+    };
+    const { app, search, getThreadById, sessionToken } = apiApp(listPages, threadPayloads);
     const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
     expect(result.threads.map(t => t.threadId)).toEqual(['b', 'a', 'c']);
+    expect(result.threads[0]).toEqual({
+      threadId: 'b', subject: 'Bの件名', from: 'B Sender <b@example.test>',
+      date: '2026-11-28T18:00:00.000Z', snippet: 'Tom & Jerry',
+      messageCount: 2, isUnread: true, hasAttachment: true,
+    });
+    expect(result.threads[1]).toMatchObject({ isUnread: false, hasAttachment: false, messageCount: 1 });
     expect(result.hasMore).toBe(false);
     expect(search).not.toHaveBeenCalled();
-    const apiCall = app.fetch.mock.calls.find(([url]) => String(url).startsWith('https://gmail.googleapis.com/'));
-    expect(apiCall[1].headers.Authorization).toBe('Bearer test-token');
-    expect(new URL(apiCall[0]).searchParams.get('q')).toBe('in:anywhere -in:spam -in:trash');
+    expect(getThreadById).not.toHaveBeenCalled();
+    const listCall = app.fetch.mock.calls.find(([url]) => String(url).includes('/messages?'));
+    expect(listCall[1].headers.Authorization).toBe('Bearer test-token');
+    expect(new URL(listCall[0]).searchParams.get('q')).toBe('in:anywhere -in:spam -in:trash');
+    const threadCall = app.fetch.mock.calls.find(([url]) => String(url).includes('/threads/'));
+    expect(threadCall[0]).toContain('format=metadata');
   });
 
   it('pages through the API stream until the requested page is filled', () => {
     const ids = Array.from({ length: 60 }, (_, i) => 't' + i);
-    const threadsById = Object.fromEntries(ids.map(id => [id, apiThread(id)]));
+    const threadPayloads = Object.fromEntries(ids.map(id => [id, singleMeta(id)]));
     const pageOf = (list, token) => ({ body: {
       messages: list.map(id => ({ id: 'm-' + id, threadId: id })),
       ...(token ? { nextPageToken: token } : {}),
     } });
-    const { app, sessionToken } = apiApp(threadsById, [pageOf(ids.slice(0, 30), 'tok2'), pageOf(ids.slice(30))]);
+    const { app, sessionToken } = apiApp(
+      [pageOf(ids.slice(0, 30), 'tok2'), pageOf(ids.slice(30))], threadPayloads);
     const result = app.post({ action: 'search_threads', sessionToken, query: 'x', page: 1 });
     expect(result.threads.map(t => t.threadId)).toEqual(ids.slice(25, 50));
     expect(result.hasMore).toBe(true);
-    const apiCalls = app.fetch.mock.calls.filter(([url]) => String(url).startsWith('https://gmail.googleapis.com/'));
-    expect(apiCalls).toHaveLength(2);
-    expect(new URL(apiCalls[1][0]).searchParams.get('pageToken')).toBe('tok2');
+    const listCalls = app.fetch.mock.calls.filter(([url]) => String(url).includes('/messages?'));
+    expect(listCalls).toHaveLength(2);
+    expect(new URL(listCalls[1][0]).searchParams.get('pageToken')).toBe('tok2');
   });
 
   it('stops paging the API at the page cap and still reports hasMore', () => {
-    const threadsById = {};
-    const apiPages = [0, 1, 2].map(p => ({ body: {
+    const threadPayloads = {};
+    const listPages = [0, 1, 2].map(p => ({ body: {
       messages: Array.from({ length: 10 }, (_, i) => {
         const id = 'p' + p + 't' + i;
-        threadsById[id] = apiThread(id);
+        threadPayloads[id] = singleMeta(id);
         return { id: 'm-' + id, threadId: id };
       }),
       nextPageToken: 'tok' + (p + 2),
     } }));
-    const { app, sessionToken } = apiApp(threadsById, apiPages);
+    const { app, sessionToken } = apiApp(listPages, threadPayloads);
     const result = app.post({ action: 'search_threads', sessionToken, query: 'x', page: 0 });
     expect(result.threads).toHaveLength(25);
     expect(result.hasMore).toBe(true);
-    const apiCalls = app.fetch.mock.calls.filter(([url]) => String(url).startsWith('https://gmail.googleapis.com/'));
-    expect(apiCalls).toHaveLength(3);
+    const listCalls = app.fetch.mock.calls.filter(([url]) => String(url).includes('/messages?'));
+    expect(listCalls).toHaveLength(3);
   });
 
   it('returns an empty page when the API finds nothing', () => {
-    const { app, search, sessionToken } = apiApp({}, [{ body: { resultSizeEstimate: 0 } }]);
+    const { app, search, sessionToken } = apiApp([{ body: { resultSizeEstimate: 0 } }], {});
     const result = app.post({ action: 'search_threads', sessionToken, query: 'zzz', page: 0 });
     expect(result).toMatchObject({ ok: true, hasMore: false, threads: [] });
     expect(search).not.toHaveBeenCalled();
   });
 
-  it('skips threads the API lists but GmailApp cannot load', () => {
-    const good = apiThread('good');
-    const empty = fakeThread('empty', '件名');
-    const getThreadById = id => {
-      if (id === 'boom') throw new Error('gone');
-      if (id === 'gone') return null;
-      return { good, empty }[id];
+  it('skips threads whose metadata cannot be loaded', () => {
+    const listPages = [{ body: { messages: [
+      { id: 'm1', threadId: 'bad' }, { id: 'm2', threadId: 'empty' },
+      { id: 'm3', threadId: 'good' },
+    ] } }];
+    const threadPayloads = {
+      bad: { code: 500 },
+      empty: { body: { id: 'empty', messages: [] } },
+      good: singleMeta('good'),
     };
-    const { app, sessionToken } = apiApp({}, [{ body: { messages: [
-      { id: 'm1', threadId: 'boom' }, { id: 'm2', threadId: 'gone' },
-      { id: 'm3', threadId: 'empty' }, { id: 'm4', threadId: 'good' },
-    ] } }], getThreadById);
+    const { app, sessionToken } = apiApp(listPages, threadPayloads);
     const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
     expect(result.threads.map(t => t.threadId)).toEqual(['good']);
+  });
+
+  it('builds summaries via GmailApp when the metadata fetch itself fails', () => {
+    const listPages = [{ body: { messages: [
+      { id: 'm2', threadId: 'a' }, { id: 'm1', threadId: 'b' },
+    ] } }];
+    const appThreads = {
+      a: fakeThread('a', '件名 a', fakeMessage('a1', '2026-11-28T12:00:00Z')),
+      b: fakeThread('b', '件名 b', fakeMessage('b1', '2026-11-28T13:00:00Z')),
+    };
+    const { app, getThreadById, sessionToken } = apiApp(listPages, {}, { appThreads, failThreadsFetch: true });
+    const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(result.threads.map(t => t.threadId)).toEqual(['a', 'b']);
+    expect(getThreadById).toHaveBeenCalledTimes(2);
   });
 
   it('falls back to the GmailApp window order when the API is unavailable', () => {
