@@ -806,11 +806,38 @@ describe('mail search and thread detail (read-only)', () => {
     });
   });
 
-  it('passes a typed query through unchanged and pages by offset', () => {
+  it('passes a typed query through unchanged and fetches the window for the page', () => {
     const { app, search, sessionToken } = searchApp([]);
     const result = app.post({ action: 'search_threads', sessionToken, query: 'from:boss@example.test', page: 2 });
-    expect(search).toHaveBeenCalledExactlyOnceWith('from:boss@example.test', 50, 25);
+    expect(search).toHaveBeenCalledExactlyOnceWith('from:boss@example.test', 0, 75);
     expect(result).toEqual({ ok: true, page: 2, pageSize: 25, hasMore: false, threads: [] });
+  });
+
+  it('orders threads by their newest message, not by the search order', () => {
+    const active = fakeThread('active', '件名 active',
+      fakeMessage('a1', '2026-11-28T10:00:00Z'),
+      fakeMessage('a2', '2026-11-28T18:00:00Z'));
+    const stale = fakeThread('stale', '件名 stale',
+      fakeMessage('s1', '2026-11-28T12:00:00Z'));
+    // Gmail returns the stale thread first (e.g. ordered by first message).
+    const { app, sessionToken } = searchApp([stale, active]);
+    const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(result.threads.map(t => t.threadId)).toEqual(['active', 'stale']);
+  });
+
+  it('keeps the newest-first order across page boundaries', () => {
+    const threads = Array.from({ length: 30 }, (_, i) =>
+      fakeThread('t' + i, '件名 ' + i,
+        fakeMessage('m' + i, new Date(Date.UTC(2026, 10, 28, i)).toISOString())));
+    // Hand the threads over oldest-first, as a misordered search would.
+    const { app, sessionToken } = searchApp([...threads].reverse());
+    const page0 = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(page0.threads.map(t => t.threadId)).toEqual(
+      Array.from({ length: 25 }, (_, i) => 't' + (29 - i)));
+    expect(page0.hasMore).toBe(true);
+    const page1 = app.post({ action: 'search_threads', sessionToken, query: '', page: 1 });
+    expect(page1.threads.map(t => t.threadId)).toEqual(['t4', 't3', 't2', 't1', 't0']);
+    expect(page1.hasMore).toBe(false);
   });
 
   it('reports hasMore only on a full page', () => {

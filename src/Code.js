@@ -567,6 +567,7 @@ const DETAIL_ACTIONS = ['message_detail', 'prepare_reply', 'confirm_reply'];
 const READ_ACTIONS = ['search_threads', 'thread_detail'];
 const SHARE_ACTIONS = ['validate_share', 'issue_share_link'];
 const SEARCH_PAGE_SIZE = 25;
+const SEARCH_FETCH_LIMIT = 500;
 const SEARCH_MAX_PAGE = 100;
 const SEARCH_QUERY_LIMIT = 200;
 const SEARCH_SNIPPET_LIMIT = 100;
@@ -784,9 +785,21 @@ function threadSummary(thread) {
 function searchThreads(body) {
   const request = searchRequest(body);
   if (!request) return { ok: false, error: 'invalid_query' };
+  // GmailApp.search does not order threads by their newest message (a
+  // thread can sit at the position of its first message), so paging in
+  // that order buries active threads on later pages. Fetch the window
+  // covering the requested page from the top, sort by the newest
+  // message date, then cut the page. Very deep pages (window over the
+  // fetch limit) keep the offset fetch and sort within the page.
+  const fetchCount = (request.page + 1) * SEARCH_PAGE_SIZE;
+  const windowed = fetchCount <= SEARCH_FETCH_LIMIT;
   let threads;
   try {
-    threads = GmailApp.search(request.query, request.page * SEARCH_PAGE_SIZE, SEARCH_PAGE_SIZE);
+    threads = GmailApp.search(
+      request.query,
+      windowed ? 0 : request.page * SEARCH_PAGE_SIZE,
+      windowed ? fetchCount : SEARCH_PAGE_SIZE,
+    );
   } catch {
     return { ok: false, error: 'search_failed' };
   }
@@ -799,12 +812,18 @@ function searchThreads(body) {
       // Skip a thread that cannot be read instead of failing the page.
     }
   }
+  summaries.sort((a, b) =>
+    Date.parse(b.date) - Date.parse(a.date) ||
+    (a.threadId < b.threadId ? -1 : a.threadId === b.threadId ? 0 : 1));
+  const start = windowed ? request.page * SEARCH_PAGE_SIZE : 0;
   return {
     ok: true,
     page: request.page,
     pageSize: SEARCH_PAGE_SIZE,
-    hasMore: (threads || []).length === SEARCH_PAGE_SIZE,
-    threads: summaries,
+    hasMore:
+      summaries.length > start + SEARCH_PAGE_SIZE ||
+      (threads || []).length === (windowed ? fetchCount : SEARCH_PAGE_SIZE),
+    threads: summaries.slice(start, start + SEARCH_PAGE_SIZE),
   };
 }
 
