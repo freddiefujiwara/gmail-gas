@@ -920,6 +920,7 @@ function threadSummaries(ids) {
 
 
 const LIST_CACHE_SHEET = 'list_cache';
+const LIST_CACHE_SPREADSHEET_KEY = 'LIST_CACHE_SPREADSHEET_ID';
 const LIST_CACHE_COLUMNS = ['view', 'page', 'refreshed_at', 'payload'];
 // The four views the /gmail chips offer, as normalized search queries.
 // A time-driven trigger refreshes them into the bound spreadsheet so
@@ -937,7 +938,19 @@ const LIST_CACHE_TTL_MS = 10 * 60 * 1000;
 
 function listCacheSheet(create) {
   try {
-    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    const props = PropertiesService.getScriptProperties();
+    let id = String(props.getProperty(LIST_CACHE_SPREADSHEET_KEY) || '').trim();
+    // Only the refresh trigger/editor may discover its own container.
+    // Deployed web apps have no active spreadsheet and never use this path.
+    if (!id && create) {
+      const bound = SpreadsheetApp.getActiveSpreadsheet();
+      if (!bound) return null;
+      id = bound.getId();
+      if (!id) return null;
+      props.setProperty(LIST_CACHE_SPREADSHEET_KEY, id);
+    }
+    if (!id) return null;
+    const spreadsheet = SpreadsheetApp.openById(id);
     if (!spreadsheet) return null;
     let sheet = spreadsheet.getSheetByName(LIST_CACHE_SHEET);
     if (!sheet) {
@@ -995,58 +1008,68 @@ const LIST_CACHE_REFRESH_BUDGET_MS = 4 * 60 * 1000;
 const LIST_CACHE_CURSOR_KEY = 'LIST_CACHE_CURSOR';
 
 function refreshListCache() {
+  const sheet = listCacheSheet(true);
+  if (!sheet) return { ok: false, error: 'cache_unavailable' };
+  const startedAt = Date.now();
+  const updated = new Map();
+  if (sheet.getLastRow() >= 2) {
+    const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, LIST_CACHE_COLUMNS.length).getValues();
+    for (const row of rows) updated.set(row[0] + '\n' + Number(row[1]), row);
+  }
+  const put = (view, page, result) => updated.set(view + '\n' + page,
+    [view, page, startedAt, JSON.stringify({ threads: result.threads, hasMore: result.hasMore })]);
+  const exhausted = new Set();
+  for (const view of LIST_CACHE_VIEWS) {
+    const result = liveSearchThreads({ query: view, page: 0 });
+    if (!result.ok) return { ok: false, error: 'refresh_failed' };
+    put(view, 0, result);
+    if (!result.hasMore) exhausted.add(view);
+  }
+  const deep = [];
+  for (const view of LIST_CACHE_VIEWS) {
+    for (let page = 1; page < LIST_CACHE_PAGES; page++) deep.push([view, page]);
+  }
+  const props = PropertiesService.getScriptProperties();
+  let cursor = Math.max(0, parseInt(props.getProperty(LIST_CACHE_CURSOR_KEY), 10) || 0) % deep.length;
+  let lastAttempted = -1;
+  for (let steps = 0; steps < deep.length; steps++) {
+    if (Date.now() - startedAt >= LIST_CACHE_REFRESH_BUDGET_MS) break;
+    const index = (cursor + steps) % deep.length;
+    const [view, page] = deep[index];
+    if (exhausted.has(view)) continue;
+    const result = liveSearchThreads({ query: view, page });
+    lastAttempted = index;
+    if (!result.ok) break;
+    put(view, page, result);
+    if (!result.hasMore) exhausted.add(view);
+  }
+  const rows = [LIST_CACHE_COLUMNS];
+  for (const view of LIST_CACHE_VIEWS) {
+    for (let page = 0; page < LIST_CACHE_PAGES; page++) {
+      const row = updated.get(view + '\n' + page);
+      if (row) rows.push(row);
+    }
+  }
+  const rowCount = rows.length - 1;
+  // Fetch and serialize off-lock; only publish while holding the shared lock.
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(30 * 1000)) return { ok: false, error: 'locked' };
+  if (!lock.tryLock(1000)) return { ok: false, error: 'locked' };
   try {
-    const sheet = listCacheSheet(true);
-    if (!sheet) return { ok: false, error: 'cache_unavailable' };
-    const startedAt = Date.now();
-    const updated = new Map();
-    if (sheet.getLastRow() >= 2) {
-      const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, LIST_CACHE_COLUMNS.length).getValues();
-      for (const row of rows) updated.set(row[0] + '\n' + Number(row[1]), row);
+    const lastRow = sheet.getLastRow();
+    // Page 0 is always published for all four views. Its timestamp guards
+    // against an older concurrent refresh overwriting a newer snapshot.
+    if (lastRow > 1 && Number(sheet.getRange(2, 3).getValues()[0][0]) >= startedAt) {
+      return { ok: false, error: 'superseded' };
     }
-    const put = (view, page, result) => updated.set(view + '\n' + page,
-      [view, page, startedAt, JSON.stringify({ threads: result.threads, hasMore: result.hasMore })]);
-    const exhausted = new Set();
-    for (const view of LIST_CACHE_VIEWS) {
-      const result = liveSearchThreads({ query: view, page: 0 });
-      if (!result.ok) return { ok: false, error: 'refresh_failed' };
-      put(view, 0, result);
-      if (!result.hasMore) exhausted.add(view);
-    }
-    const deep = [];
-    for (const view of LIST_CACHE_VIEWS) {
-      for (let page = 1; page < LIST_CACHE_PAGES; page++) deep.push([view, page]);
-    }
-    const props = PropertiesService.getScriptProperties();
-    let cursor = Math.max(0, parseInt(props.getProperty(LIST_CACHE_CURSOR_KEY), 10) || 0) % deep.length;
-    let lastAttempted = -1;
-    for (let steps = 0; steps < deep.length; steps++) {
-      if (Date.now() - startedAt >= LIST_CACHE_REFRESH_BUDGET_MS) break;
-      const index = (cursor + steps) % deep.length;
-      const [view, page] = deep[index];
-      if (exhausted.has(view)) continue;
-      const result = liveSearchThreads({ query: view, page });
-      lastAttempted = index;
-      if (!result.ok) break;
-      put(view, page, result);
-      if (!result.hasMore) exhausted.add(view);
-    }
+    // Blank unused rows in the same write. Never erase the previous snapshot
+    // before the replacement is ready or when the write fails.
+    while (rows.length < lastRow) rows.push(['', '', '', '']);
+    sheet.getRange(1, 1, rows.length, LIST_CACHE_COLUMNS.length).setValues(rows);
+    SpreadsheetApp.flush();
     if (lastAttempted >= 0) {
       props.setProperty(LIST_CACHE_CURSOR_KEY, String((lastAttempted + 1) % deep.length));
     }
-    const rows = [LIST_CACHE_COLUMNS];
-    for (const view of LIST_CACHE_VIEWS) {
-      for (let page = 0; page < LIST_CACHE_PAGES; page++) {
-        const row = updated.get(view + '\n' + page);
-        if (row) rows.push(row);
-      }
-    }
-    sheet.clear();
-    sheet.getRange(1, 1, rows.length, LIST_CACHE_COLUMNS.length).setValues(rows);
-    SpreadsheetApp.flush();
-    return { ok: true, rows: rows.length - 1 };
+    return { ok: true, rows: rowCount };
   } finally {
     lock.releaseLock();
   }
