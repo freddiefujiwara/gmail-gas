@@ -37,7 +37,7 @@ try {
   rmSync(dir, { recursive: true, force: true });
 }
 
-function fixture(extra = {}) {
+function fixture(extra = {}, hmacLead) {
   let time = now;
   const properties = { GOOGLE_CLIENT_ID: client, ALLOWED_EMAILS: gmail + ', ' + work, SESSION_SECRET: secret };
   const fetch = vi.fn(() => ({
@@ -66,7 +66,13 @@ function fixture(extra = {}) {
       base64DecodeWebSafe: value => Array.from(Buffer.from(value, 'base64url')),
       base64EncodeWebSafe: value => Buffer.from(value).toString('base64url'),
       base64Encode: value => Buffer.from(value).toString('base64'),
-      computeHmacSha256Signature: (value, key) => [...createHmac('sha256', key).update(value).digest()],
+      computeHmacSha256Signature: (value, key) => {
+        const bytes = [...createHmac('sha256', key).update(value).digest()];
+        if (hmacLead !== undefined && /^gmail-gas\/(?:compose|reply)\/v\d+:\["send",/.test(value)) {
+          bytes[0] = hmacLead;
+        }
+        return bytes;
+      },
       DigestAlgorithm: { SHA_256: 'SHA_256' },
       computeDigest: (algorithm, value) => [...createHash('sha256').update(String(value)).digest()],
       getUuid: randomUUID,
@@ -1221,7 +1227,7 @@ describe('share link sign-in', () => {
 
 describe('ze route sending (home server)', () => {
   const zeToken = 'ze-token-fixture';
-  function setup() {
+  function setup(hmacLead) {
     const rows = [];
     const isLocked = { value: false };
     const log = {
@@ -1267,7 +1273,7 @@ describe('ze route sending (home server)', () => {
         releaseLock: () => { isLocked.value = false; },
       }) },
       Session: { getEffectiveUser: () => ({ getEmail: () => gmail }) },
-    });
+    }, hmacLead);
     const { sessionToken } = app.login(idToken({}));
     app.properties.COMPOSE_MODE = 'send';
     app.properties.COMPOSE_SEND_LOG_ID = 'fixture_id_never_use_in_prod';
@@ -1338,4 +1344,24 @@ describe('ze route sending (home server)', () => {
       inReplyTo: 'orig-123@example.test', references: '<root-1@example.test> <orig-123@example.test>',
     });
   });
+  it.each([
+    ['compose', 0xf8, '-', { to: 'target@example.test', subject: 'Test', message: 'Test', from: 'rakuten@ze.gs' }],
+    ['reply', 0xfc, '_', { messageId: 'msgze1', message: 'Test reply' }],
+  ])('uses one valid transport ID throughout %s when a proof starts with punctuation', (kind, lead, character, draft) => {
+    const s = setup(lead);
+    const { confirmation } = s.post('prepare_' + kind, draft);
+    const proof = confirmation.split('.')[1];
+    expect(proof[0]).toBe(character);
+    const result = s.post('confirm_' + kind, { ...draft, confirmation });
+    expect(result.sent).toBe('pending');
+    expect(result.attempt).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+    expect(s.rows[1][0]).toBe(result.attempt);
+    expect(s.zeCalls).toEqual(['https://home.invalid/mail-send/' + result.attempt]);
+    expect(s.app.get({ parameter: { action: 'ze_payload', attempt: result.attempt, token: zeToken } }).message).toBe(draft.message);
+    expect(s.post('send_status', { attempt: result.attempt })).toEqual({ ok: true, status: 'pending' });
+    expect(s.app.post({ action: 'ze_report', attempt: result.attempt, token: zeToken, status: 'sent' })).toEqual({ ok: true });
+    expect(s.post('confirm_' + kind, { ...draft, confirmation })).toMatchObject({ sent: true, duplicate: true });
+    expect(s.zeCalls).toHaveLength(1);
+  });
+
 });
