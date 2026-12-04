@@ -203,7 +203,7 @@ describe('synthetic Gmail RSS preview', () => {
     const xml = app.rss([messages[20], ...messages, null]);
     const ids = [...xml.matchAll(/<guid isPermaLink="false">gmail:([^<]+)<\/guid>/g)].map(m => m[1]);
     expect(ids).toEqual(messages.slice(8).reverse().map(m => m.id));
-    const links = [...xml.matchAll(/<link>https:\/\/freddiefujiwara\.com\/gmail\/\?m=([^<]+)<\/link>/g)].map(m => m[1]);
+    const links = [...xml.matchAll(/<link>https:\/\/freddiefujiwara\.com\/gmail\/m\/([^<]+)<\/link>/g)].map(m => m[1]);
     expect(links).toEqual(ids);
     expect(xml).toContain('&amp;lt;img');
     expect(xml).not.toContain('<img');
@@ -876,17 +876,17 @@ describe('mail search and thread detail (read-only)', () => {
   });
 });
 
-describe('magic link sign-in', () => {
+describe('share link sign-in', () => {
   const issue = app => {
     const session = app.login(idToken({}));
-    return app.post({ action: 'issue_magic_link', sessionToken: session.sessionToken });
+    return app.post({ action: 'issue_share_link', sessionToken: session.sessionToken });
   };
 
   it('requires a session to issue a link', () => {
     const app = fixture();
-    expect(app.post({ action: 'issue_magic_link' })).toEqual(denied);
-    expect(app.post({ action: 'issue_magic_link', sessionToken: 'bogus.token' })).toEqual(denied);
-    expect(app.properties.MAGIC_TOKEN_HASH).toBeUndefined();
+    expect(app.post({ action: 'issue_share_link' })).toEqual(denied);
+    expect(app.post({ action: 'issue_share_link', sessionToken: 'bogus.token' })).toEqual(denied);
+    expect(app.properties.SHARE_TOKEN_HASH).toBeUndefined();
   });
 
   it('issues a one-month link, stores only its hash, and exchanges it for a session', () => {
@@ -895,11 +895,11 @@ describe('magic link sign-in', () => {
     expect(issued.ok).toBe(true);
     expect(issued.token).toMatch(/^[0-9a-f]{64}$/);
     expect(issued.expiresAt).toBe(new Date(now + ttl).toISOString());
-    expect(app.properties.MAGIC_TOKEN_HASH).toMatch(/^[0-9a-f]{64}$/);
-    expect(app.properties.MAGIC_TOKEN_HASH).not.toBe(issued.token);
-    expect(app.properties.MAGIC_EMAIL).toBe(gmail);
+    expect(app.properties.SHARE_TOKEN_HASH).toMatch(/^[0-9a-f]{64}$/);
+    expect(app.properties.SHARE_TOKEN_HASH).not.toBe(issued.token);
+    expect(app.properties.SHARE_EMAIL).toBe(gmail);
 
-    const exchanged = app.post({ action: 'exchange_magic', token: issued.token });
+    const exchanged = app.post({ action: 'validate_share', share_token: issued.token });
     expect(exchanged.ok).toBe(true);
     expect(app.validate(exchanged.sessionToken))
       .toEqual({ ok: true, expiresAt: exchanged.expiresAt });
@@ -907,21 +907,21 @@ describe('magic link sign-in', () => {
 
   it('rejects wrong, malformed, and unissued tokens', () => {
     const app = fixture();
-    expect(app.post({ action: 'exchange_magic', token: 'a'.repeat(64) })).toEqual(denied);
+    expect(app.post({ action: 'validate_share', share_token: 'a'.repeat(64) })).toEqual(denied);
     const issued = issue(app);
     const wrong = (issued.token[0] === 'a' ? 'b' : 'a') + issued.token.slice(1);
-    expect(app.post({ action: 'exchange_magic', token: wrong })).toEqual(denied);
-    expect(app.post({ action: 'exchange_magic', token: issued.token.toUpperCase() })).toEqual(denied);
-    expect(app.post({ action: 'exchange_magic', token: 'short' })).toEqual(denied);
-    expect(app.post({ action: 'exchange_magic', token: 42 })).toEqual(denied);
-    expect(app.post({ action: 'exchange_magic' })).toEqual(denied);
+    expect(app.post({ action: 'validate_share', share_token: wrong })).toEqual(denied);
+    expect(app.post({ action: 'validate_share', share_token: issued.token.toUpperCase() })).toEqual(denied);
+    expect(app.post({ action: 'validate_share', share_token: 'short' })).toEqual(denied);
+    expect(app.post({ action: 'validate_share', share_token: 42 })).toEqual(denied);
+    expect(app.post({ action: 'validate_share' })).toEqual(denied);
   });
 
   it('rejects the link after its month has passed', () => {
     const app = fixture();
     const issued = issue(app);
     app.at(now + ttl + 1000);
-    expect(app.post({ action: 'exchange_magic', token: issued.token })).toEqual(denied);
+    expect(app.post({ action: 'validate_share', share_token: issued.token })).toEqual(denied);
   });
 
   it('revokes the previous link when a new one is issued', () => {
@@ -929,7 +929,7 @@ describe('magic link sign-in', () => {
     const first = issue(app);
     const second = issue(app);
     expect(second.token).not.toBe(first.token);
-    expect(app.post({ action: 'exchange_magic', token: first.token })).toEqual(denied);
-    expect(app.post({ action: 'exchange_magic', token: second.token }).ok).toBe(true);
+    expect(app.post({ action: 'validate_share', share_token: first.token })).toEqual(denied);
+    expect(app.post({ action: 'validate_share', share_token: second.token }).ok).toBe(true);
   });
 });

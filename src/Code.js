@@ -164,7 +164,7 @@ function rssSnapshot(messages, bodyLimit = MAX_EXCERPT) {
       // The item link opens the /gmail/ detail screen for this message
       // (sign-in required there). row.id is already restricted to
       // URL-safe characters by the filter above.
-      '<link>https://freddiefujiwara.com/gmail/?m=' + row.id + '</link>',
+      '<link>https://freddiefujiwara.com/gmail/m/' + row.id + '</link>',
       '<dc:creator>' + xmlText(row.from) + '</dc:creator>',
       '<pubDate>' + new Date(row.timestamp).toUTCString() + '</pubDate>',
       // RSS descriptions can contain HTML; escape once for text within HTML
@@ -379,7 +379,7 @@ function runCompose(body, session, settings, now) {
 const DETAIL_BODY_LIMIT = 100000;
 const DETAIL_ACTIONS = ['message_detail', 'prepare_reply', 'confirm_reply'];
 const READ_ACTIONS = ['search_threads', 'thread_detail'];
-const MAGIC_ACTIONS = ['exchange_magic', 'issue_magic_link'];
+const SHARE_ACTIONS = ['validate_share', 'issue_share_link'];
 const SEARCH_PAGE_SIZE = 25;
 const SEARCH_MAX_PAGE = 100;
 const SEARCH_QUERY_LIMIT = 200;
@@ -843,39 +843,42 @@ function bridgeLive(body) {
   }
 }
 
-// Magic link sign-in. A signed-in user issues a link that stays
-// valid for one month (the session TTL); only the SHA-256 hash of
-// the token is stored, in the script properties together with the
-// issuer's identity and the expiry. Reissuing replaces the stored
-// hash, which revokes the previous link. Opening the link exchanges
-// the token for a normal session for the issuer's identity; the
-// session validation afterwards re-checks the allowlist as usual.
-function magicLinkHash(token) {
+// Share link sign-in, in the same shape as the other apps'
+// temporary share links: the token travels in the link's #share=
+// fragment and reaches this backend as the share_token field. A
+// signed-in user issues a link that stays valid for one month
+// (the session TTL); only the SHA-256 hash of the token is
+// stored, in the script properties together with the issuer's
+// identity and the expiry. Reissuing replaces the stored hash,
+// which revokes the previous link. validate_share exchanges a
+// valid token for a normal session for the issuer's identity;
+// the session validation afterwards re-checks the allowlist.
+function shareTokenHash(token) {
   const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, token, Utilities.Charset.UTF_8);
   return digest.map(byte => ('0' + (byte & 0xff).toString(16)).slice(-2)).join('');
 }
 
-function issueMagicLink(session, now) {
+function issueShareLink(session, now) {
   const token = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
   const expiresAt = now + SESSION_TTL_MS;
   PropertiesService.getScriptProperties().setProperties({
-    MAGIC_TOKEN_HASH: magicLinkHash(token),
-    MAGIC_EXPIRES_AT: String(expiresAt),
-    MAGIC_EMAIL: session.email,
-    MAGIC_SUB: session.sub,
+    SHARE_TOKEN_HASH: shareTokenHash(token),
+    SHARE_EXPIRES_AT: String(expiresAt),
+    SHARE_EMAIL: session.email,
+    SHARE_SUB: session.sub,
   });
   return { ok: true, token, expiresAt: new Date(expiresAt).toISOString() };
 }
 
-function exchangeMagicIdentity(token, now) {
+function validateShareIdentity(token, now) {
   if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) return null;
   const properties = PropertiesService.getScriptProperties();
-  const hash = properties.getProperty('MAGIC_TOKEN_HASH');
-  const expiresAt = Number(properties.getProperty('MAGIC_EXPIRES_AT'));
-  const email = properties.getProperty('MAGIC_EMAIL');
-  const sub = properties.getProperty('MAGIC_SUB');
+  const hash = properties.getProperty('SHARE_TOKEN_HASH');
+  const expiresAt = Number(properties.getProperty('SHARE_EXPIRES_AT'));
+  const email = properties.getProperty('SHARE_EMAIL');
+  const sub = properties.getProperty('SHARE_SUB');
   if (!hash || !email || !sub || !Number.isSafeInteger(expiresAt) || expiresAt <= now) return null;
-  if (!equalSignature(hash, magicLinkHash(token))) return null;
+  if (!equalSignature(hash, shareTokenHash(token))) return null;
   return { email, sub };
 }
 
@@ -890,7 +893,7 @@ function doPost(event) {
     if (BRIDGE_PREVIEW_ACTIONS.includes(body?.action)) return authOutput(bridgePreview(body));
     if (BRIDGE_ACTIONS.includes(body?.action)) return authOutput(bridgeLive(body));
     if (text.length > MAX_AUTH_BODY_LENGTH) return authOutput({ ok: false });
-    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...MAGIC_ACTIONS].includes(body?.action)) {
+    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });
     }
     const settings = authSettings();
@@ -900,16 +903,16 @@ function doPost(event) {
     if (body.action === 'exchange_session') {
       const identity = verifyGoogleIdentity(body.idToken, settings, now);
       if (identity) return authOutput({ ok: true, ...issueSession(identity, settings.secret, now) });
-    } else if (body.action === 'exchange_magic') {
-      const identity = exchangeMagicIdentity(body.token, now);
+    } else if (body.action === 'validate_share') {
+      const identity = validateShareIdentity(body.share_token, now);
       if (identity) return authOutput({ ok: true, ...issueSession(identity, settings.secret, now) });
     } else {
       const session = validateSession(body.sessionToken, settings, now);
       if (session && body.action === 'validate_session') {
         return authOutput({ ok: true, expiresAt: session.expiresAt });
       }
-      if (session && body.action === 'issue_magic_link') {
-        return authOutput(issueMagicLink(session, now));
+      if (session && body.action === 'issue_share_link') {
+        return authOutput(issueShareLink(session, now));
       }
       if (session) return authOutput(READ_ACTIONS.includes(body.action)
         ? runRead(body)
