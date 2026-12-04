@@ -993,19 +993,60 @@ describe('mail search and thread detail (read-only)', () => {
     expect(search).not.toHaveBeenCalled();
   });
 
-  it('skips threads whose metadata cannot be loaded', () => {
-    const listPages = [{ body: { messages: [
-      { id: 'm1', threadId: 'bad' }, { id: 'm2', threadId: 'empty' },
-      { id: 'm3', threadId: 'good' },
-    ] } }];
+  it('recovers only unavailable metadata rows in the original API order', () => {
+    const ids = ['first', 'limited', 'gone', 'unavailable', 'last'];
+    const listPages = [{ body: { messages: ids.map(id => ({ id: 'm-' + id, threadId: id })) } }];
     const threadPayloads = {
-      bad: { code: 500 },
-      empty: { body: { id: 'empty', messages: [] } },
-      good: singleMeta('good'),
+      first: singleMeta('first'),
+      limited: { code: 429 },
+      gone: { code: 404 },
+      unavailable: { code: 503 },
+      last: singleMeta('last'),
     };
-    const { app, sessionToken } = apiApp(listPages, threadPayloads);
+    const appThreads = Object.fromEntries(['limited', 'unavailable'].map(id => [
+      id, fakeThread(id, '件名 ' + id, fakeMessage('m-' + id, '2026-11-29T12:00:00Z')),
+    ]));
+    const { app, search, getThreadById, sessionToken } = apiApp(listPages, threadPayloads, { appThreads });
     const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
-    expect(result.threads.map(t => t.threadId)).toEqual(['good']);
+    expect(result).toMatchObject({ ok: true, hasMore: false });
+    expect(result.threads.map(t => t.threadId)).toEqual(['first', 'limited', 'unavailable', 'last']);
+    expect(getThreadById.mock.calls).toEqual([['limited'], ['unavailable']]);
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it('recovers when every metadata response is temporarily unavailable', () => {
+    const ids = ['a', 'b'];
+    const listPages = [{ body: { messages: ids.map(id => ({ id: 'm-' + id, threadId: id })) } }];
+    const threadPayloads = { a: { code: 503 }, b: { code: 503 } };
+    const appThreads = Object.fromEntries(ids.map(id => [
+      id, fakeThread(id, '件名 ' + id, fakeMessage('m-' + id, '2026-11-29T12:00:00Z')),
+    ]));
+    const { app, getThreadById, sessionToken } = apiApp(listPages, threadPayloads, { appThreads });
+    const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(result.threads.map(t => t.threadId)).toEqual(ids);
+    expect(getThreadById.mock.calls).toEqual([['a'], ['b']]);
+  });
+
+  it('returns a search error if neither source can load an expected thread', () => {
+    const listPages = [{ body: { messages: [
+      { id: 'm-a', threadId: 'a' }, { id: 'm-b', threadId: 'b' },
+    ] } }];
+    const threadPayloads = { a: singleMeta('a'), b: { code: 503 } };
+    const broken = { getMessages: () => { throw new Error('GmailApp unavailable'); } };
+    for (const appThreads of [{}, { b: broken }]) {
+      const { app, sessionToken } = apiApp(listPages, threadPayloads, { appThreads });
+      expect(app.post({ action: 'search_threads', sessionToken, query: '', page: 0 }))
+        .toEqual({ ok: false, error: 'search_failed' });
+    }
+  });
+
+  it('uses GmailApp when a 200 response has no usable thread metadata', () => {
+    const listPages = [{ body: { messages: [{ id: 'm-a', threadId: 'a' }] } }];
+    const appThreads = { a: fakeThread('a', '件名 a', fakeMessage('m-a', '2026-11-29T12:00:00Z')) };
+    const { app, getThreadById, sessionToken } = apiApp(listPages, { a: metaThread('a', []) }, { appThreads });
+    const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(result.threads.map(t => t.threadId)).toEqual(['a']);
+    expect(getThreadById.mock.calls).toEqual([['a']]);
   });
 
   it('builds summaries via GmailApp when the metadata fetch itself fails', () => {
