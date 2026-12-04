@@ -3,7 +3,7 @@ import { readFileSync, mkdtempSync, mkdirSync, copyFileSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
-import { createHmac, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { build } from '../build.js';
 
 const now = 1795900000000;
@@ -49,7 +49,11 @@ function fixture(extra = {}) {
   const context = createContext({
     ...extra,
     Date: class extends Date { static now() { return time; } },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: key => properties[key] ?? null }) },
+    PropertiesService: { getScriptProperties: () => ({
+      getProperty: key => properties[key] ?? null,
+      setProperty: (key, value) => { properties[key] = String(value); },
+      setProperties: values => { for (const [key, value] of Object.entries(values)) properties[key] = String(value); },
+    }) },
     CacheService: { getScriptCache: () => ({ get: key => cache.get(key) ?? null, put: (key, value) => cache.set(key, value) }) },
     UrlFetchApp: { fetch },
     ContentService: {
@@ -63,6 +67,8 @@ function fixture(extra = {}) {
       base64EncodeWebSafe: value => Buffer.from(value).toString('base64url'),
       base64Encode: value => Buffer.from(value).toString('base64'),
       computeHmacSha256Signature: (value, key) => [...createHmac('sha256', key).update(value).digest()],
+      DigestAlgorithm: { SHA_256: 'SHA_256' },
+      computeDigest: (algorithm, value) => [...createHash('sha256').update(String(value)).digest()],
       getUuid: randomUUID,
     },
   });
@@ -867,5 +873,63 @@ describe('mail search and thread detail (read-only)', () => {
       .toEqual({ ok: false, error: 'invalid_thread' });
     expect(app.post({ action: 'thread_detail', sessionToken }))
       .toEqual({ ok: false, error: 'invalid_thread' });
+  });
+});
+
+describe('magic link sign-in', () => {
+  const issue = app => {
+    const session = app.login(idToken({}));
+    return app.post({ action: 'issue_magic_link', sessionToken: session.sessionToken });
+  };
+
+  it('requires a session to issue a link', () => {
+    const app = fixture();
+    expect(app.post({ action: 'issue_magic_link' })).toEqual(denied);
+    expect(app.post({ action: 'issue_magic_link', sessionToken: 'bogus.token' })).toEqual(denied);
+    expect(app.properties.MAGIC_TOKEN_HASH).toBeUndefined();
+  });
+
+  it('issues a one-month link, stores only its hash, and exchanges it for a session', () => {
+    const app = fixture();
+    const issued = issue(app);
+    expect(issued.ok).toBe(true);
+    expect(issued.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(issued.expiresAt).toBe(new Date(now + ttl).toISOString());
+    expect(app.properties.MAGIC_TOKEN_HASH).toMatch(/^[0-9a-f]{64}$/);
+    expect(app.properties.MAGIC_TOKEN_HASH).not.toBe(issued.token);
+    expect(app.properties.MAGIC_EMAIL).toBe(gmail);
+
+    const exchanged = app.post({ action: 'exchange_magic', token: issued.token });
+    expect(exchanged.ok).toBe(true);
+    expect(app.validate(exchanged.sessionToken))
+      .toEqual({ ok: true, expiresAt: exchanged.expiresAt });
+  });
+
+  it('rejects wrong, malformed, and unissued tokens', () => {
+    const app = fixture();
+    expect(app.post({ action: 'exchange_magic', token: 'a'.repeat(64) })).toEqual(denied);
+    const issued = issue(app);
+    const wrong = (issued.token[0] === 'a' ? 'b' : 'a') + issued.token.slice(1);
+    expect(app.post({ action: 'exchange_magic', token: wrong })).toEqual(denied);
+    expect(app.post({ action: 'exchange_magic', token: issued.token.toUpperCase() })).toEqual(denied);
+    expect(app.post({ action: 'exchange_magic', token: 'short' })).toEqual(denied);
+    expect(app.post({ action: 'exchange_magic', token: 42 })).toEqual(denied);
+    expect(app.post({ action: 'exchange_magic' })).toEqual(denied);
+  });
+
+  it('rejects the link after its month has passed', () => {
+    const app = fixture();
+    const issued = issue(app);
+    app.at(now + ttl + 1000);
+    expect(app.post({ action: 'exchange_magic', token: issued.token })).toEqual(denied);
+  });
+
+  it('revokes the previous link when a new one is issued', () => {
+    const app = fixture();
+    const first = issue(app);
+    const second = issue(app);
+    expect(second.token).not.toBe(first.token);
+    expect(app.post({ action: 'exchange_magic', token: first.token })).toEqual(denied);
+    expect(app.post({ action: 'exchange_magic', token: second.token }).ok).toBe(true);
   });
 });

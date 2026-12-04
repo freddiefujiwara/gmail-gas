@@ -379,6 +379,7 @@ function runCompose(body, session, settings, now) {
 const DETAIL_BODY_LIMIT = 100000;
 const DETAIL_ACTIONS = ['message_detail', 'prepare_reply', 'confirm_reply'];
 const READ_ACTIONS = ['search_threads', 'thread_detail'];
+const MAGIC_ACTIONS = ['exchange_magic', 'issue_magic_link'];
 const SEARCH_PAGE_SIZE = 25;
 const SEARCH_MAX_PAGE = 100;
 const SEARCH_QUERY_LIMIT = 200;
@@ -842,6 +843,42 @@ function bridgeLive(body) {
   }
 }
 
+// Magic link sign-in. A signed-in user issues a link that stays
+// valid for one month (the session TTL); only the SHA-256 hash of
+// the token is stored, in the script properties together with the
+// issuer's identity and the expiry. Reissuing replaces the stored
+// hash, which revokes the previous link. Opening the link exchanges
+// the token for a normal session for the issuer's identity; the
+// session validation afterwards re-checks the allowlist as usual.
+function magicLinkHash(token) {
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, token, Utilities.Charset.UTF_8);
+  return digest.map(byte => ('0' + (byte & 0xff).toString(16)).slice(-2)).join('');
+}
+
+function issueMagicLink(session, now) {
+  const token = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+  const expiresAt = now + SESSION_TTL_MS;
+  PropertiesService.getScriptProperties().setProperties({
+    MAGIC_TOKEN_HASH: magicLinkHash(token),
+    MAGIC_EXPIRES_AT: String(expiresAt),
+    MAGIC_EMAIL: session.email,
+    MAGIC_SUB: session.sub,
+  });
+  return { ok: true, token, expiresAt: new Date(expiresAt).toISOString() };
+}
+
+function exchangeMagicIdentity(token, now) {
+  if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) return null;
+  const properties = PropertiesService.getScriptProperties();
+  const hash = properties.getProperty('MAGIC_TOKEN_HASH');
+  const expiresAt = Number(properties.getProperty('MAGIC_EXPIRES_AT'));
+  const email = properties.getProperty('MAGIC_EMAIL');
+  const sub = properties.getProperty('MAGIC_SUB');
+  if (!hash || !email || !sub || !Number.isSafeInteger(expiresAt) || expiresAt <= now) return null;
+  if (!equalSignature(hash, magicLinkHash(token))) return null;
+  return { email, sub };
+}
+
 function doPost(event) {
   try {
     const text = event?.postData?.contents;
@@ -853,7 +890,7 @@ function doPost(event) {
     if (BRIDGE_PREVIEW_ACTIONS.includes(body?.action)) return authOutput(bridgePreview(body));
     if (BRIDGE_ACTIONS.includes(body?.action)) return authOutput(bridgeLive(body));
     if (text.length > MAX_AUTH_BODY_LENGTH) return authOutput({ ok: false });
-    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', ...READ_ACTIONS, ...DETAIL_ACTIONS].includes(body?.action)) {
+    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...MAGIC_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });
     }
     const settings = authSettings();
@@ -863,10 +900,16 @@ function doPost(event) {
     if (body.action === 'exchange_session') {
       const identity = verifyGoogleIdentity(body.idToken, settings, now);
       if (identity) return authOutput({ ok: true, ...issueSession(identity, settings.secret, now) });
+    } else if (body.action === 'exchange_magic') {
+      const identity = exchangeMagicIdentity(body.token, now);
+      if (identity) return authOutput({ ok: true, ...issueSession(identity, settings.secret, now) });
     } else {
       const session = validateSession(body.sessionToken, settings, now);
       if (session && body.action === 'validate_session') {
         return authOutput({ ok: true, expiresAt: session.expiresAt });
+      }
+      if (session && body.action === 'issue_magic_link') {
+        return authOutput(issueMagicLink(session, now));
       }
       if (session) return authOutput(READ_ACTIONS.includes(body.action)
         ? runRead(body)
