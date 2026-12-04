@@ -984,24 +984,63 @@ function readListCache(query, page, now) {
   return null;
 }
 
-// Runs from a time-driven trigger (see installListCacheTrigger). All
-// rows are built before the sheet is touched, so a failed refresh
-// leaves the previous cache in place for the read path to age out.
+// Runs from a time-driven trigger (see installListCacheTrigger).
+// One live page costs tens of seconds and an Apps Script execution
+// is capped at 6 minutes, so a run refreshes page 0 of every view
+// first (that is what opening the list reads), then keeps filling
+// deeper pages in rotation while the time budget lasts. Pages a run
+// does not reach keep their previous rows and age out on the read
+// side; a failed page-0 refresh leaves the whole cache untouched.
+const LIST_CACHE_REFRESH_BUDGET_MS = 4 * 60 * 1000;
+const LIST_CACHE_CURSOR_KEY = 'LIST_CACHE_CURSOR';
+
 function refreshListCache() {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(30 * 1000)) return { ok: false, error: 'locked' };
   try {
     const sheet = listCacheSheet(true);
     if (!sheet) return { ok: false, error: 'cache_unavailable' };
-    const refreshedAt = Date.now();
+    const startedAt = Date.now();
+    const updated = new Map();
+    if (sheet.getLastRow() >= 2) {
+      const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, LIST_CACHE_COLUMNS.length).getValues();
+      for (const row of rows) updated.set(row[0] + '\n' + Number(row[1]), row);
+    }
+    const put = (view, page, result) => updated.set(view + '\n' + page,
+      [view, page, startedAt, JSON.stringify({ threads: result.threads, hasMore: result.hasMore })]);
+    const exhausted = new Set();
+    for (const view of LIST_CACHE_VIEWS) {
+      const result = liveSearchThreads({ query: view, page: 0 });
+      if (!result.ok) return { ok: false, error: 'refresh_failed' };
+      put(view, 0, result);
+      if (!result.hasMore) exhausted.add(view);
+    }
+    const deep = [];
+    for (const view of LIST_CACHE_VIEWS) {
+      for (let page = 1; page < LIST_CACHE_PAGES; page++) deep.push([view, page]);
+    }
+    const props = PropertiesService.getScriptProperties();
+    let cursor = Math.max(0, parseInt(props.getProperty(LIST_CACHE_CURSOR_KEY), 10) || 0) % deep.length;
+    let lastAttempted = -1;
+    for (let steps = 0; steps < deep.length; steps++) {
+      if (Date.now() - startedAt >= LIST_CACHE_REFRESH_BUDGET_MS) break;
+      const index = (cursor + steps) % deep.length;
+      const [view, page] = deep[index];
+      if (exhausted.has(view)) continue;
+      const result = liveSearchThreads({ query: view, page });
+      lastAttempted = index;
+      if (!result.ok) break;
+      put(view, page, result);
+      if (!result.hasMore) exhausted.add(view);
+    }
+    if (lastAttempted >= 0) {
+      props.setProperty(LIST_CACHE_CURSOR_KEY, String((lastAttempted + 1) % deep.length));
+    }
     const rows = [LIST_CACHE_COLUMNS];
     for (const view of LIST_CACHE_VIEWS) {
       for (let page = 0; page < LIST_CACHE_PAGES; page++) {
-        const result = liveSearchThreads({ query: view, page });
-        if (!result.ok) return { ok: false, error: 'refresh_failed' };
-        rows.push([view, page, refreshedAt,
-          JSON.stringify({ threads: result.threads, hasMore: result.hasMore })]);
-        if (!result.hasMore) break;
+        const row = updated.get(view + '\n' + page);
+        if (row) rows.push(row);
       }
     }
     sheet.clear();
