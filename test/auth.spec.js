@@ -770,10 +770,11 @@ describe('mail search and thread detail (read-only)', () => {
     getId: () => id,
     getFirstMessageSubject: () => subject,
     getMessages: () => messages,
+    getLastMessageDate: () => messages[messages.length - 1].getDate(),
   });
 
   function searchApp(threads, searchImpl) {
-    const search = vi.fn(searchImpl || (() => threads));
+    const search = vi.fn(searchImpl || ((_query, start, max) => threads.slice(start, start + max)));
     const app = fixture({ GmailApp: { search } });
     const { sessionToken } = app.login(idToken({}));
     return { app, search, sessionToken };
@@ -795,7 +796,7 @@ describe('mail search and thread detail (read-only)', () => {
     const thread = fakeThread('thread1', '件名 aaa111', older, newer);
     const { app, search, sessionToken } = searchApp([thread]);
     const result = app.post({ action: 'search_threads', sessionToken, query: '  ', page: 0 });
-    expect(search).toHaveBeenCalledExactlyOnceWith('in:anywhere -in:spam -in:trash', 0, 25);
+    expect(search).toHaveBeenCalledExactlyOnceWith('in:anywhere -in:spam -in:trash', 0, 200);
     expect(result).toEqual({
       ok: true, page: 0, pageSize: 25, hasMore: false,
       threads: [{
@@ -809,7 +810,7 @@ describe('mail search and thread detail (read-only)', () => {
   it('passes a typed query through unchanged and fetches the window for the page', () => {
     const { app, search, sessionToken } = searchApp([]);
     const result = app.post({ action: 'search_threads', sessionToken, query: 'from:boss@example.test', page: 2 });
-    expect(search).toHaveBeenCalledExactlyOnceWith('from:boss@example.test', 0, 75);
+    expect(search).toHaveBeenCalledExactlyOnceWith('from:boss@example.test', 0, 200);
     expect(result).toEqual({ ok: true, page: 2, pageSize: 25, hasMore: false, threads: [] });
   });
 
@@ -830,7 +831,7 @@ describe('mail search and thread detail (read-only)', () => {
       fakeThread('t' + i, '件名 ' + i,
         fakeMessage('m' + i, new Date(Date.UTC(2026, 10, 28, i)).toISOString())));
     // Hand the threads over oldest-first, as a misordered search would.
-    const { app, sessionToken } = searchApp([...threads].reverse());
+    const { app, sessionToken } = searchApp(threads);
     const page0 = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
     expect(page0.threads.map(t => t.threadId)).toEqual(
       Array.from({ length: 25 }, (_, i) => 't' + (29 - i)));
@@ -840,13 +841,30 @@ describe('mail search and thread detail (read-only)', () => {
     expect(page1.hasMore).toBe(false);
   });
 
-  it('reports hasMore only on a full page', () => {
-    const threads = Array.from({ length: 25 }, (_, i) =>
+  it('surfaces an active thread buried past the first page of the search order', () => {
+    const threads = Array.from({ length: 29 }, (_, i) =>
+      fakeThread('t' + i, '件名 ' + i,
+        fakeMessage('m' + i, new Date(Date.UTC(2026, 10, 28, 0, (i + 1) * 30)).toISOString())));
+    const active = fakeThread('active', '件名 active',
+      fakeMessage('a1', '2026-11-28T00:30:00Z'),
+      fakeMessage('a2', '2026-11-28T23:59:00Z'));
+    // The search order places the active thread last (by its first message).
+    const { app, sessionToken } = searchApp([...threads, active]);
+    const page0 = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(page0.threads[0].threadId).toBe('active');
+    expect(page0.threads).toHaveLength(25);
+  });
+
+  it('reports hasMore when more threads remain beyond the page', () => {
+    const threads = Array.from({ length: 30 }, (_, i) =>
       fakeThread('t' + i, '件名 ' + i, fakeMessage('m' + i, '2026-11-28T12:00:00Z')));
     const { app, sessionToken } = searchApp(threads);
     const result = app.post({ action: 'search_threads', sessionToken, query: 'x', page: 0 });
     expect(result.hasMore).toBe(true);
     expect(result.threads).toHaveLength(25);
+    const lastPage = app.post({ action: 'search_threads', sessionToken, query: 'x', page: 1 });
+    expect(lastPage.hasMore).toBe(false);
+    expect(lastPage.threads).toHaveLength(5);
   });
 
   it('rejects malformed queries and pages', () => {
