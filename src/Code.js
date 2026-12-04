@@ -567,6 +567,7 @@ const DETAIL_ACTIONS = ['message_detail', 'prepare_reply', 'confirm_reply'];
 const READ_ACTIONS = ['search_threads', 'thread_detail'];
 const SHARE_ACTIONS = ['validate_share', 'issue_share_link'];
 const SEARCH_PAGE_SIZE = 25;
+const SEARCH_WINDOW_SIZE = 200;
 const SEARCH_FETCH_LIMIT = 500;
 const SEARCH_MAX_PAGE = 100;
 const SEARCH_QUERY_LIMIT = 200;
@@ -787,43 +788,52 @@ function searchThreads(body) {
   if (!request) return { ok: false, error: 'invalid_query' };
   // GmailApp.search does not order threads by their newest message (a
   // thread can sit at the position of its first message), so paging in
-  // that order buries active threads on later pages. Fetch the window
-  // covering the requested page from the top, sort by the newest
-  // message date, then cut the page. Very deep pages (window over the
+  // that order buries active threads on later pages. Fetch a window of
+  // threads from the top, order them by last message date (a cheap call
+  // that needs no message bodies), cut the page, and only then build
+  // summaries for the threads on it. Very deep pages (window over the
   // fetch limit) keep the offset fetch and sort within the page.
-  const fetchCount = (request.page + 1) * SEARCH_PAGE_SIZE;
+  const pageStart = request.page * SEARCH_PAGE_SIZE;
+  const fetchCount = Math.max(pageStart + SEARCH_PAGE_SIZE, SEARCH_WINDOW_SIZE);
   const windowed = fetchCount <= SEARCH_FETCH_LIMIT;
   let threads;
   try {
     threads = GmailApp.search(
       request.query,
-      windowed ? 0 : request.page * SEARCH_PAGE_SIZE,
+      windowed ? 0 : pageStart,
       windowed ? fetchCount : SEARCH_PAGE_SIZE,
     );
   } catch {
     return { ok: false, error: 'search_failed' };
   }
-  const summaries = [];
+  const dated = [];
   for (const thread of threads || []) {
     try {
-      const summary = threadSummary(thread);
+      dated.push({ thread, last: thread.getLastMessageDate().getTime(), id: thread.getId() });
+    } catch {
+      // Skip a thread that cannot be read instead of failing the page.
+    }
+  }
+  dated.sort((a, b) =>
+    b.last - a.last || (a.id < b.id ? -1 : a.id === b.id ? 0 : 1));
+  const start = windowed ? pageStart : 0;
+  const summaries = [];
+  for (const entry of dated.slice(start, start + SEARCH_PAGE_SIZE)) {
+    try {
+      const summary = threadSummary(entry.thread);
       if (summary) summaries.push(summary);
     } catch {
       // Skip a thread that cannot be read instead of failing the page.
     }
   }
-  summaries.sort((a, b) =>
-    Date.parse(b.date) - Date.parse(a.date) ||
-    (a.threadId < b.threadId ? -1 : a.threadId === b.threadId ? 0 : 1));
-  const start = windowed ? request.page * SEARCH_PAGE_SIZE : 0;
   return {
     ok: true,
     page: request.page,
     pageSize: SEARCH_PAGE_SIZE,
     hasMore:
-      summaries.length > start + SEARCH_PAGE_SIZE ||
+      dated.length > start + SEARCH_PAGE_SIZE ||
       (threads || []).length === (windowed ? fetchCount : SEARCH_PAGE_SIZE),
-    threads: summaries.slice(start, start + SEARCH_PAGE_SIZE),
+    threads: summaries,
   };
 }
 
