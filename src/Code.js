@@ -918,9 +918,121 @@ function threadSummaries(ids) {
   return summaries;
 }
 
+
+const LIST_CACHE_SHEET = 'list_cache';
+const LIST_CACHE_COLUMNS = ['view', 'page', 'refreshed_at', 'payload'];
+// The four views the /gmail chips offer, as normalized search queries.
+// A time-driven trigger refreshes them into the bound spreadsheet so
+// the list opens from the sheet instead of paying the live search
+// cost (measured at 20-36s) on every open. Any other query, a stale
+// cache, and an explicit fresh request all stay on the live path.
+const LIST_CACHE_VIEWS = [
+  'in:anywhere -in:spam -in:trash',
+  'in:inbox',
+  'is:unread',
+  'has:attachment',
+];
+const LIST_CACHE_PAGES = 10;
+const LIST_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function listCacheSheet(create) {
+  try {
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    if (!spreadsheet) return null;
+    let sheet = spreadsheet.getSheetByName(LIST_CACHE_SHEET);
+    if (!sheet) {
+      if (!create) return null;
+      sheet = spreadsheet.insertSheet(LIST_CACHE_SHEET);
+    }
+    if (sheet.getLastRow() === 0) {
+      if (!create) return null;
+      sheet.appendRow(LIST_CACHE_COLUMNS);
+    } else {
+      const columns = sheet.getRange(1, 1, 1, LIST_CACHE_COLUMNS.length).getValues()[0];
+      if (!LIST_CACHE_COLUMNS.every((name, i) => columns[i] === name)) return null;
+    }
+    return sheet;
+  } catch {
+    return null;
+  }
+}
+
+function readListCache(query, page, now) {
+  const sheet = listCacheSheet(false);
+  if (!sheet || sheet.getLastRow() < 2) return null;
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, LIST_CACHE_COLUMNS.length).getValues();
+  for (const row of rows) {
+    if (row[0] !== query || Number(row[1]) !== page) continue;
+    const refreshedAt = Number(row[2]);
+    if (!Number.isFinite(refreshedAt) || now - refreshedAt > LIST_CACHE_TTL_MS) return null;
+    try {
+      const payload = JSON.parse(String(row[3]));
+      if (!payload || !Array.isArray(payload.threads)) return null;
+      return {
+        ok: true,
+        page,
+        pageSize: SEARCH_PAGE_SIZE,
+        hasMore: payload.hasMore === true,
+        threads: payload.threads,
+        cached: true,
+        cachedAt: new Date(refreshedAt).toISOString(),
+      };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// Runs from a time-driven trigger (see installListCacheTrigger). All
+// rows are built before the sheet is touched, so a failed refresh
+// leaves the previous cache in place for the read path to age out.
+function refreshListCache() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30 * 1000)) return { ok: false, error: 'locked' };
+  try {
+    const sheet = listCacheSheet(true);
+    if (!sheet) return { ok: false, error: 'cache_unavailable' };
+    const refreshedAt = Date.now();
+    const rows = [LIST_CACHE_COLUMNS];
+    for (const view of LIST_CACHE_VIEWS) {
+      for (let page = 0; page < LIST_CACHE_PAGES; page++) {
+        const result = liveSearchThreads({ query: view, page });
+        if (!result.ok) return { ok: false, error: 'refresh_failed' };
+        rows.push([view, page, refreshedAt,
+          JSON.stringify({ threads: result.threads, hasMore: result.hasMore })]);
+        if (!result.hasMore) break;
+      }
+    }
+    sheet.clear();
+    sheet.getRange(1, 1, rows.length, LIST_CACHE_COLUMNS.length).setValues(rows);
+    SpreadsheetApp.flush();
+    return { ok: true, rows: rows.length - 1 };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// One-time setup per Apps Script project (production and staging):
+// run this from the editor once, and the cache stays warm.
+function installListCacheTrigger() {
+  for (const trigger of ScriptApp.getProjectTriggers()) {
+    if (trigger.getHandlerFunction() === 'refreshListCache') ScriptApp.deleteTrigger(trigger);
+  }
+  ScriptApp.newTrigger('refreshListCache').timeBased().everyMinutes(5).create();
+}
+
 function searchThreads(body) {
   const request = searchRequest(body);
   if (!request) return { ok: false, error: 'invalid_query' };
+  if (body.fresh !== true && LIST_CACHE_VIEWS.includes(request.query)) {
+    const cached = readListCache(request.query, request.page, Date.now());
+    if (cached) return cached;
+  }
+  return liveSearchThreads(request);
+}
+
+function liveSearchThreads(request) {
   const pageStart = request.page * SEARCH_PAGE_SIZE;
   const ordered = apiThreadOrder(request.query, pageStart);
   if (ordered) {

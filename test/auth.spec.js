@@ -85,6 +85,8 @@ function fixture(extra = {}, hmacLead) {
   return {
     properties, fetch, post, get: context.doGet, rss: context.rssSnapshot, at: value => { time = value; },
     login: idToken => post({ action: 'exchange_session', idToken }),
+    refreshListCache: () => context.refreshListCache(),
+    installListCacheTrigger: () => context.installListCacheTrigger(),
     validate: sessionToken => post({ action: 'validate_session', sessionToken }),
   };
 }
@@ -1364,4 +1366,125 @@ describe('ze route sending (home server)', () => {
     expect(s.zeCalls).toHaveLength(1);
   });
 
+});
+
+describe('list cache (spreadsheet-warmed views)', () => {
+  const fakeMessage = (id, date) => ({
+    getId: () => id,
+    getSubject: () => '件名 ' + id,
+    getFrom: () => 'Sender <s@example.test>',
+    getTo: () => 'owner@example.test',
+    getDate: () => new Date(date),
+    getPlainBody: () => '本文 ' + id,
+    isUnread: () => false,
+    getAttachments: () => [],
+    getThread: () => ({ getId: () => 'thread-' + id }),
+  });
+  const fakeThread = (id, date) => {
+    const message = fakeMessage(id, date);
+    return {
+      getId: () => id,
+      getFirstMessageSubject: () => '件名 ' + id,
+      getMessages: () => [message],
+      getLastMessageDate: () => new Date(date),
+    };
+  };
+  function fakeCacheSheet() {
+    const rows = [];
+    return {
+      rows,
+      getLastRow: () => rows.length,
+      appendRow: row => rows.push([...row]),
+      clear: () => { rows.length = 0; },
+      getRange(start, col, len = 1, width = 1) {
+        return {
+          getValues: () => rows.slice(start - 1, start - 1 + len).map(r => r.slice(col - 1, col - 1 + width)),
+          setValues: values => {
+            for (let i = 0; i < values.length; i++) rows[start - 1 + i] = [...values[i]];
+          },
+        };
+      },
+    };
+  }
+  function cacheApp(threads) {
+    const sheet = fakeCacheSheet();
+    const spreadsheet = {
+      getSheetByName: name => (name === 'list_cache' && sheet.rows.length >= 0 ? sheet : null),
+      insertSheet: () => sheet,
+    };
+    const search = vi.fn((_query, start, max) => threads.slice(start, start + max));
+    const app = fixture({
+      GmailApp: { search },
+      SpreadsheetApp: { getActiveSpreadsheet: () => spreadsheet, flush: vi.fn() },
+      LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
+    });
+    const { sessionToken } = app.login(idToken({}));
+    return { app, search, sessionToken, sheet };
+  }
+  const threads = () => [
+    fakeThread('t1', '2026-11-28T09:00:00Z'),
+    fakeThread('t2', '2026-11-28T15:00:00Z'),
+    fakeThread('t3', '2026-11-28T12:00:00Z'),
+  ];
+
+  it('serves a chip view from the warmed cache without searching again', () => {
+    const { app, search, sessionToken, sheet } = cacheApp(threads());
+    expect(app.refreshListCache()).toEqual({ ok: true, rows: 4 });
+    expect(sheet.rows[0]).toEqual(['view', 'page', 'refreshed_at', 'payload']);
+    expect(sheet.rows).toHaveLength(5);
+    search.mockClear();
+    const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(search).not.toHaveBeenCalled();
+    expect(result.ok).toBe(true);
+    expect(result.cached).toBe(true);
+    expect(result.cachedAt).toBe(new Date(now).toISOString());
+    expect(result.threads.map(t => t.threadId)).toEqual(['t2', 't3', 't1']);
+    const inbox = app.post({ action: 'search_threads', sessionToken, query: 'in:inbox', page: 0 });
+    expect(inbox.cached).toBe(true);
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the live search when the cache is stale', () => {
+    const { app, search, sessionToken, sheet } = cacheApp(threads());
+    sheet.rows.push(['view', 'page', 'refreshed_at', 'payload'],
+      ['in:anywhere -in:spam -in:trash', 0, now - 11 * 60 * 1000,
+        JSON.stringify({ threads: [], hasMore: false })]);
+    const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(search).toHaveBeenCalled();
+    expect(result.cached).toBeUndefined();
+    expect(result.threads.map(t => t.threadId)).toEqual(['t2', 't3', 't1']);
+  });
+
+  it('bypasses a warm cache for an explicit fresh request and for other queries', () => {
+    const { app, search, sessionToken } = cacheApp(threads());
+    expect(app.refreshListCache().ok).toBe(true);
+    search.mockClear();
+    const fresh = app.post({ action: 'search_threads', sessionToken, query: '', page: 0, fresh: true });
+    expect(search).toHaveBeenCalled();
+    expect(fresh.cached).toBeUndefined();
+    search.mockClear();
+    const other = app.post({ action: 'search_threads', sessionToken, query: 'from:boss@example.test', page: 0 });
+    expect(search).toHaveBeenCalled();
+    expect(other.cached).toBeUndefined();
+  });
+
+  it('installs exactly one five-minute refresh trigger', () => {
+    const deleted = [];
+    const created = [];
+    const app = fixture({
+      ScriptApp: {
+        getProjectTriggers: () => [
+          { getHandlerFunction: () => 'refreshListCache' },
+          { getHandlerFunction: () => 'somethingElse' },
+        ],
+        deleteTrigger: trigger => deleted.push(trigger.getHandlerFunction()),
+        newTrigger: handler => ({
+          timeBased: () => ({ everyMinutes: minutes => ({ create: () => created.push([handler, minutes]) }) }),
+        }),
+      },
+    });
+    app.installListCacheTrigger();
+    expect(deleted).toEqual(['refreshListCache']);
+    expect(created).toEqual([['refreshListCache', 5]]);
+  });
 });
