@@ -85,8 +85,6 @@ function fixture(extra = {}, hmacLead) {
   return {
     properties, fetch, post, get: context.doGet, rss: context.rssSnapshot, at: value => { time = value; },
     login: idToken => post({ action: 'exchange_session', idToken }),
-    refreshListCache: () => context.refreshListCache(),
-    installListCacheTrigger: () => context.installListCacheTrigger(),
     validate: sessionToken => post({ action: 'validate_session', sessionToken }),
   };
 }
@@ -1368,7 +1366,7 @@ describe('ze route sending (home server)', () => {
 
 });
 
-describe('list cache (spreadsheet-warmed views)', () => {
+describe('list cache (lazy CacheService views) and batch metadata', () => {
   const fakeMessage = (id, date) => ({
     getId: () => id,
     getSubject: () => '件名 ' + id,
@@ -1389,119 +1387,146 @@ describe('list cache (spreadsheet-warmed views)', () => {
       getLastMessageDate: () => new Date(date),
     };
   };
-  function fakeCacheSheet() {
-    const rows = [];
-    return {
-      rows,
-      getLastRow: () => rows.length,
-      appendRow: row => rows.push([...row]),
-      clear: () => { rows.length = 0; },
-      getRange(start, col, len = 1, width = 1) {
-        return {
-          getValues: () => rows.slice(start - 1, start - 1 + len).map(r => r.slice(col - 1, col - 1 + width)),
-          setValues: values => {
-            for (let i = 0; i < values.length; i++) rows[start - 1 + i] = [...values[i]];
-          },
-        };
-      },
-    };
-  }
-  function cacheApp(threads) {
-    const sheet = fakeCacheSheet();
-    const spreadsheet = {
-      getSheetByName: name => (name === 'list_cache' && sheet.rows.length >= 0 ? sheet : null),
-      insertSheet: () => sheet,
-    };
-    const search = vi.fn((_query, start, max) => threads.slice(start, start + max));
-    const app = fixture({
-      GmailApp: { search },
-      SpreadsheetApp: { getActiveSpreadsheet: () => spreadsheet, flush: vi.fn() },
-      LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
-    });
-    const { sessionToken } = app.login(idToken({}));
-    return { app, search, sessionToken, sheet };
-  }
   const threads = () => [
     fakeThread('t1', '2026-11-28T09:00:00Z'),
     fakeThread('t2', '2026-11-28T15:00:00Z'),
     fakeThread('t3', '2026-11-28T12:00:00Z'),
   ];
+  function lazyApp() {
+    const search = vi.fn((_query, start, max) =>
+      threads().slice(start, start + max));
+    const app = fixture({ GmailApp: { search } });
+    const { sessionToken } = app.login(idToken({}));
+    return { app, search, sessionToken };
+  }
 
-  it('serves a chip view from the warmed cache without searching again', () => {
-    const { app, search, sessionToken, sheet } = cacheApp(threads());
-    expect(app.refreshListCache()).toEqual({ ok: true, rows: 4 });
-    expect(sheet.rows[0]).toEqual(['view', 'page', 'refreshed_at', 'payload']);
-    expect(sheet.rows).toHaveLength(5);
-    search.mockClear();
-    const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
-    expect(search).not.toHaveBeenCalled();
-    expect(result.ok).toBe(true);
-    expect(result.cached).toBe(true);
-    expect(result.cachedAt).toBe(new Date(now).toISOString());
-    expect(result.threads.map(t => t.threadId)).toEqual(['t2', 't3', 't1']);
+  it('caches a chip view on first use and serves repeats without searching again', () => {
+    const { app, search, sessionToken } = lazyApp();
+    const first = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(first.cached).toBeUndefined();
+    expect(first.threads.map(t => t.threadId)).toEqual(['t2', 't3', 't1']);
+    expect(search).toHaveBeenCalledTimes(1);
+    const second = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(second.cached).toBe(true);
+    expect(second.cachedAt).toBe(new Date(now).toISOString());
+    expect(second.threads.map(t => t.threadId)).toEqual(['t2', 't3', 't1']);
+    expect(search).toHaveBeenCalledTimes(1);
     const inbox = app.post({ action: 'search_threads', sessionToken, query: 'in:inbox', page: 0 });
-    expect(inbox.cached).toBe(true);
-    expect(search).not.toHaveBeenCalled();
+    expect(inbox.cached).toBeUndefined();
+    expect(search).toHaveBeenCalledTimes(2);
   });
 
-  it('fills deeper pages after page 0 and serves them from the cache', () => {
-    const many = Array.from({ length: 30 }, (_, i) =>
-      fakeThread('t' + i, new Date(Date.UTC(2026, 10, 28, i)).toISOString()));
-    const { app, search, sessionToken } = cacheApp(many);
-    expect(app.refreshListCache()).toEqual({ ok: true, rows: 6 });
-    search.mockClear();
-    const page1 = app.post({ action: 'search_threads', sessionToken, query: '', page: 1 });
-    expect(search).not.toHaveBeenCalled();
-    expect(page1.cached).toBe(true);
-    expect(page1.threads.map(x => x.threadId)).toEqual(
-      Array.from({ length: 10 }, (_, i) => 't' + (19 - i)));
-    expect(page1.hasMore).toBe(true);
-    const page2 = app.post({ action: 'search_threads', sessionToken, query: '', page: 2 });
-    expect(page2.cached).toBe(true);
-    expect(page2.hasMore).toBe(false);
+  it('does not cache arbitrary keyword searches', () => {
+    const { app, search, sessionToken } = lazyApp();
+    app.post({ action: 'search_threads', sessionToken, query: 'from:boss@example.test', page: 0 });
+    app.post({ action: 'search_threads', sessionToken, query: 'from:boss@example.test', page: 0 });
+    expect(search).toHaveBeenCalledTimes(2);
   });
 
-  it('falls back to the live search when the cache is stale', () => {
-    const { app, search, sessionToken, sheet } = cacheApp(threads());
-    sheet.rows.push(['view', 'page', 'refreshed_at', 'payload'],
-      ['in:anywhere -in:spam -in:trash', 0, now - 16 * 60 * 1000,
-        JSON.stringify({ threads: [], hasMore: false })]);
-    const result = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
-    expect(search).toHaveBeenCalled();
-    expect(result.cached).toBeUndefined();
-    expect(result.threads.map(t => t.threadId)).toEqual(['t2', 't3', 't1']);
-  });
-
-  it('bypasses a warm cache for an explicit fresh request and for other queries', () => {
-    const { app, search, sessionToken } = cacheApp(threads());
-    expect(app.refreshListCache().ok).toBe(true);
-    search.mockClear();
+  it('fresh:true bypasses the stored page and re-stores it', () => {
+    const { app, search, sessionToken } = lazyApp();
+    app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
     const fresh = app.post({ action: 'search_threads', sessionToken, query: '', page: 0, fresh: true });
-    expect(search).toHaveBeenCalled();
     expect(fresh.cached).toBeUndefined();
-    search.mockClear();
-    const other = app.post({ action: 'search_threads', sessionToken, query: 'from:boss@example.test', page: 0 });
-    expect(search).toHaveBeenCalled();
-    expect(other.cached).toBeUndefined();
+    expect(search).toHaveBeenCalledTimes(2);
+    const after = app.post({ action: 'search_threads', sessionToken, query: '', page: 0 });
+    expect(after.cached).toBe(true);
+    expect(search).toHaveBeenCalledTimes(2);
   });
 
-  it('installs exactly one ten-minute refresh trigger', () => {
-    const deleted = [];
-    const created = [];
+  const metaMessage = (id, { from, subject } = {}) => ({
+    id,
+    internalDate: String(Date.parse('2026-11-28T12:00:00Z')),
+    snippet: 'preview ' + id,
+    payload: {
+      headers: [
+        ...(from ? [{ name: 'From', value: from }] : []),
+        ...(subject ? [{ name: 'Subject', value: subject }] : []),
+      ],
+    },
+  });
+  const metaThread = id => ({ id, messages: [metaMessage('m-' + id, {
+    from: id + '@example.test', subject: '件名 ' + id,
+  })] });
+
+  // batchMode: 'ok' answers the batch endpoint with a real multipart
+  // body built from the request; 'fail' answers 500 so the code must
+  // fall back to per-thread fetchAll.
+  function batchApp(batchMode) {
+    const search = vi.fn(() => { throw new Error('GmailApp.search must not be used'); });
     const app = fixture({
-      ScriptApp: {
-        getProjectTriggers: () => [
-          { getHandlerFunction: () => 'refreshListCache' },
-          { getHandlerFunction: () => 'somethingElse' },
-        ],
-        deleteTrigger: trigger => deleted.push(trigger.getHandlerFunction()),
-        newTrigger: handler => ({
-          timeBased: () => ({ everyMinutes: minutes => ({ create: () => created.push([handler, minutes]) }) }),
-        }),
-      },
+      GmailApp: { search, getThreadById: vi.fn(() => null) },
+      ScriptApp: { getOAuthToken: () => 'test-token' },
     });
-    app.installListCacheTrigger();
-    expect(deleted).toEqual(['refreshListCache']);
-    expect(created).toEqual([['refreshListCache', 10]]);
+    const { sessionToken } = app.login(idToken({}));
+    app.fetch.mockClear();
+    let threadFetches = 0;
+    app.fetch.mockImplementation((url, options) => {
+      const text = String(url);
+      if (text.includes('/messages?')) {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ messages: [
+            { id: 'm-b', threadId: 'b' }, { id: 'm-a', threadId: 'a' },
+          ] }),
+          getHeaders: () => ({}),
+        };
+      }
+      if (text === 'https://gmail.googleapis.com/batch') {
+        if (batchMode === 'fail') {
+          return { getResponseCode: () => 500, getContentText: () => 'error', getHeaders: () => ({}) };
+        }
+        const boundary = 'batch_test';
+        const parts = [];
+        const itemPattern = /Content-ID: <item(\d+)>\r\n\r\nGET \/gmail\/v1\/users\/me\/threads\/([^?\s]+)/g;
+        let match;
+        while ((match = itemPattern.exec(String(options.payload))) !== null) {
+          const id = decodeURIComponent(match[2]);
+          parts.push('--' + boundary + '\r\n' +
+            'Content-Type: application/http\r\n' +
+            'Content-ID: <response-item' + match[1] + '>\r\n\r\n' +
+            'HTTP/1.1 200 OK\r\n' +
+            'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+            JSON.stringify(metaThread(id)) + '\r\n');
+        }
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => parts.join('') + '--' + boundary + '--\r\n',
+          getHeaders: () => ({ 'Content-Type': 'multipart/mixed; boundary=' + boundary }),
+        };
+      }
+      if (text.includes('/threads/')) {
+        threadFetches++;
+        const id = decodeURIComponent(text.split('/threads/')[1].split('?')[0]);
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify(metaThread(id)),
+          getHeaders: () => ({}),
+        };
+      }
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ keys: [jwk] }),
+        getHeaders: () => ({ 'Cache-Control': 'public, max-age=1000' }),
+      };
+    });
+    return { app, sessionToken, threadFetches: () => threadFetches };
+  }
+
+  it('builds summaries from one batch call instead of per-thread fetches', () => {
+    const { app, sessionToken, threadFetches } = batchApp('ok');
+    const result = app.post({ action: 'search_threads', sessionToken, query: 'from:x@example.test', page: 0 });
+    expect(result.ok).toBe(true);
+    expect(result.threads.map(t => t.threadId)).toEqual(['b', 'a']);
+    expect(result.threads[0]).toMatchObject({ subject: '件名 b', from: 'b@example.test' });
+    expect(threadFetches()).toBe(0);
+  });
+
+  it('falls back to per-thread fetches when the batch endpoint fails', () => {
+    const { app, sessionToken, threadFetches } = batchApp('fail');
+    const result = app.post({ action: 'search_threads', sessionToken, query: 'from:x@example.test', page: 0 });
+    expect(result.ok).toBe(true);
+    expect(result.threads.map(t => t.threadId)).toEqual(['b', 'a']);
+    expect(threadFetches()).toBe(2);
   });
 });
