@@ -824,28 +824,91 @@ function apiThreadOrder(query, pageStart) {
   return { ids, hasMore: ids.length > pageStart + SEARCH_PAGE_SIZE || !!pageToken };
 }
 
+const API_THREADS_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/threads/';
+
+function apiHeader(message, name) {
+  for (const header of message?.payload?.headers || []) {
+    if (String(header.name || '').toLowerCase() === name) return header.value || '';
+  }
+  return '';
+}
+
+function apiThreadSummary(data) {
+  const messages = data?.messages || [];
+  if (messages.length === 0) return null;
+  const last = messages[messages.length - 1];
+  const snippet = String(last.snippet || '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+  return {
+    threadId: data.id,
+    subject: apiHeader(messages[0], 'subject'),
+    from: apiHeader(last, 'from'),
+    date: new Date(Number(last.internalDate)).toISOString(),
+    snippet: excerpt(snippet, SEARCH_SNIPPET_LIMIT),
+    messageCount: messages.length,
+    isUnread: messages.some(message => (message.labelIds || []).includes('UNREAD')),
+    hasAttachment: (last.payload?.parts || []).some(part => !!part.filename),
+  };
+}
+
+// One metadata request per thread, fetched in parallel: enough for a
+// list row (subject, sender, date, snippet, counts, flags) without
+// loading message bodies through GmailApp. Returns null when the
+// fetch itself fails, so the caller can build summaries via GmailApp.
+function apiThreadSummaries(ids) {
+  let responses;
+  try {
+    const token = ScriptApp.getOAuthToken();
+    responses = UrlFetchApp.fetchAll(ids.map(id => ({
+      url: API_THREADS_URL + encodeURIComponent(id) + '?format=metadata',
+      headers: { Authorization: 'Bearer ' + token },
+      muteHttpExceptions: true,
+    })));
+  } catch {
+    return null;
+  }
+  const summaries = [];
+  for (let i = 0; i < ids.length; i++) {
+    try {
+      if (responses[i].getResponseCode() !== 200) continue;
+      const summary = apiThreadSummary(JSON.parse(responses[i].getContentText()));
+      if (summary) summaries.push(summary);
+    } catch {
+      // Skip a thread that cannot be read instead of failing the page.
+    }
+  }
+  return summaries;
+}
+
+function appThreadSummaries(ids) {
+  const summaries = [];
+  for (const threadId of ids) {
+    try {
+      const thread = GmailApp.getThreadById(threadId);
+      const summary = thread && threadSummary(thread);
+      if (summary) summaries.push(summary);
+    } catch {
+      // Skip a thread that cannot be read instead of failing the page.
+    }
+  }
+  return summaries;
+}
+
 function searchThreads(body) {
   const request = searchRequest(body);
   if (!request) return { ok: false, error: 'invalid_query' };
   const pageStart = request.page * SEARCH_PAGE_SIZE;
   const ordered = apiThreadOrder(request.query, pageStart);
   if (ordered) {
-    const summaries = [];
-    for (const threadId of ordered.ids.slice(pageStart, pageStart + SEARCH_PAGE_SIZE)) {
-      try {
-        const thread = GmailApp.getThreadById(threadId);
-        const summary = thread && threadSummary(thread);
-        if (summary) summaries.push(summary);
-      } catch {
-        // Skip a thread that cannot be read instead of failing the page.
-      }
-    }
+    const pageIds = ordered.ids.slice(pageStart, pageStart + SEARCH_PAGE_SIZE);
     return {
       ok: true,
       page: request.page,
       pageSize: SEARCH_PAGE_SIZE,
       hasMore: ordered.hasMore,
-      threads: summaries,
+      threads: apiThreadSummaries(pageIds) || appThreadSummaries(pageIds),
     };
   }
   return searchThreadsViaApp(request);
