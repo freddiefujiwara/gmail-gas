@@ -783,9 +783,75 @@ function threadSummary(thread) {
   };
 }
 
+const API_MESSAGES_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/messages';
+const API_MESSAGES_PER_PAGE = 250;
+const API_MAX_PAGES = 3;
+
+// The Gmail API lists messages newest first, so the first occurrence
+// of each thread in that stream is the thread's newest message: the
+// stream order is exactly the thread order the list needs, without
+// per-thread date lookups. Returns null when the API cannot be used,
+// so the caller can fall back to ordering GmailApp results itself.
+function apiThreadOrder(query, pageStart) {
+  const needed = pageStart + SEARCH_PAGE_SIZE + 1;
+  const ids = [];
+  const seen = new Set();
+  let pageToken = '';
+  try {
+    for (let page = 0; page < API_MAX_PAGES && ids.length < needed; page++) {
+      const url = API_MESSAGES_URL +
+        '?maxResults=' + API_MESSAGES_PER_PAGE +
+        '&q=' + encodeURIComponent(query) +
+        (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+      const response = UrlFetchApp.fetch(url, {
+        headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+        muteHttpExceptions: true,
+      });
+      if (response.getResponseCode() !== 200) return null;
+      const data = JSON.parse(response.getContentText());
+      for (const message of data.messages || []) {
+        if (!seen.has(message.threadId)) {
+          seen.add(message.threadId);
+          ids.push(message.threadId);
+        }
+      }
+      pageToken = data.nextPageToken || '';
+      if (!pageToken) break;
+    }
+  } catch {
+    return null;
+  }
+  return { ids, hasMore: ids.length > pageStart + SEARCH_PAGE_SIZE || !!pageToken };
+}
+
 function searchThreads(body) {
   const request = searchRequest(body);
   if (!request) return { ok: false, error: 'invalid_query' };
+  const pageStart = request.page * SEARCH_PAGE_SIZE;
+  const ordered = apiThreadOrder(request.query, pageStart);
+  if (ordered) {
+    const summaries = [];
+    for (const threadId of ordered.ids.slice(pageStart, pageStart + SEARCH_PAGE_SIZE)) {
+      try {
+        const thread = GmailApp.getThreadById(threadId);
+        const summary = thread && threadSummary(thread);
+        if (summary) summaries.push(summary);
+      } catch {
+        // Skip a thread that cannot be read instead of failing the page.
+      }
+    }
+    return {
+      ok: true,
+      page: request.page,
+      pageSize: SEARCH_PAGE_SIZE,
+      hasMore: ordered.hasMore,
+      threads: summaries,
+    };
+  }
+  return searchThreadsViaApp(request);
+}
+
+function searchThreadsViaApp(request) {
   // GmailApp.search does not order threads by their newest message (a
   // thread can sit at the position of its first message), so paging in
   // that order buries active threads on later pages. Fetch a window of
