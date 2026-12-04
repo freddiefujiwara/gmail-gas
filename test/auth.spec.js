@@ -297,7 +297,7 @@ describe('mail compose confirmation preview', () => {
     expect(app.post({ action: 'prepare_compose', sessionToken, ...draft })).toEqual(denied);
     app.properties.COMPOSE_MODE = 'preview';
     expect(app.post({ action: 'prepare_compose', ...draft })).toEqual(denied);
-    expect(app.post({ action: 'compose_status', sessionToken })).toEqual({ ok: true, mode: 'preview' });
+    expect(app.post({ action: 'compose_status', sessionToken })).toEqual({ ok: true, mode: 'preview', account: '', zeSenders: [] });
   });
 
   it('rejects multiple destinations, line breaks in headers, and oversized or blank drafts', () => {
@@ -539,7 +539,7 @@ describe('message detail and reply', () => {
     const prepared = s.post('prepare_reply', { messageId: original.id, message: replyText });
     expect(prepared.ok).toBe(true);
     expect(prepared.mode).toBe('preview');
-    expect(prepared.preview).toEqual({ to: original.from, subject: 'Re: ' + original.subject, message: replyText });
+    expect(prepared.preview).toEqual({ to: original.from, subject: 'Re: ' + original.subject, message: replyText, from: '', cc: '' });
     expect(s.post('confirm_reply', { messageId: original.id, message: replyText, confirmation: prepared.confirmation }))
       .toEqual({ ok: true, mode: 'preview', sent: false });
     expect(s.reply).not.toHaveBeenCalled();
@@ -931,5 +931,126 @@ describe('share link sign-in', () => {
     expect(second.token).not.toBe(first.token);
     expect(app.post({ action: 'validate_share', share_token: first.token })).toEqual(denied);
     expect(app.post({ action: 'validate_share', share_token: second.token }).ok).toBe(true);
+  });
+});
+
+describe('ze route sending (home server)', () => {
+  const zeToken = 'ze-token-fixture';
+  function setup() {
+    const rows = [];
+    const isLocked = { value: false };
+    const log = {
+      getLastRow: () => rows.length,
+      appendRow: row => rows.push([...row]),
+      getRange(start, col, len = 1, width = 1) {
+        return {
+          getValues: () => rows.slice(start - 1, start - 1 + len).map(r => r.slice(col - 1, col - 1 + width)),
+          setValue: value => { rows[start - 1][col - 1] = value; },
+          createTextFinder: value => ({
+            matchEntireCell() { return this; },
+            matchCase() { return this; },
+            findAll: () => rows.slice(start - 1, start - 1 + len)
+              .flatMap((r, i) => r[col - 1] === value ? [{ getRow: () => start + i }] : []),
+          }),
+        };
+      },
+    };
+    const sendEmail = vi.fn();
+    const reply = vi.fn();
+    const message = {
+      getId: () => 'msgze1',
+      getThread: () => ({ getId: () => 'threadze1' }),
+      getSubject: () => '架空の用件',
+      getFrom: () => 'Sender Fixture <sender@example.test>',
+      getTo: () => 'Owner <rakuten@ze.gs>',
+      getCc: () => '',
+      getDate: () => new Date('2026-11-28T03:00:00.000Z'),
+      getPlainBody: () => '架空の本文です。',
+      isUnread: () => false,
+      getRawContent: () => 'Message-ID: <orig-123@example.test>\r\nReferences: <root-1@example.test>\r\n\r\nbody',
+      reply,
+    };
+    const app = fixture({
+      GmailApp: { sendEmail, getMessageById: id => (id === 'msgze1' ? message : null) },
+      SpreadsheetApp: { openById: () => ({ getSheetByName: () => log }), flush: vi.fn() },
+      LockService: { getScriptLock: () => ({
+        tryLock: () => {
+          if (isLocked.value) return false;
+          isLocked.value = true;
+          return true;
+        },
+        releaseLock: () => { isLocked.value = false; },
+      }) },
+      Session: { getEffectiveUser: () => ({ getEmail: () => gmail }) },
+    });
+    const { sessionToken } = app.login(idToken({}));
+    app.properties.COMPOSE_MODE = 'send';
+    app.properties.COMPOSE_SEND_LOG_ID = 'fixture_id_never_use_in_prod';
+    app.properties.ZE_TOKEN = zeToken;
+    app.properties.ZE_SEND_URL = 'https://home.invalid/mail-send';
+    app.properties.HOME_API_TOKEN = 'home-token-fixture';
+    app.properties.ZE_LOCAL_PARTS = 'rakuten, oncolo';
+    const zeCalls = [];
+    app.fetch.mockClear();
+    app.fetch.mockImplementation(url => {
+      zeCalls.push(url);
+      return { getResponseCode: () => 200, getContentText: () => '{}', getHeaders: () => ({}) };
+    });
+    const post = (action, patch = {}) => app.post({ action, sessionToken, ...patch });
+    return { app, post, rows, sendEmail, reply, zeCalls, sessionToken };
+  }
+
+  it('stages the payload, triggers the home server, and records the reported outcome', () => {
+    const s = setup();
+    const draft = { to: 'desk@example.test', subject: '架空の件名', message: '架空の本文です', from: 'rakuten@ze.gs', cc: gmail };
+    const { confirmation } = s.post('prepare_compose', draft);
+    const result = s.post('confirm_compose', { ...draft, confirmation });
+    expect(result.ok).toBe(true);
+    expect(result.sent).toBe('pending');
+    expect(typeof result.attempt).toBe('string');
+    expect(s.sendEmail).not.toHaveBeenCalled();
+    expect(s.zeCalls).toEqual(['https://home.invalid/mail-send/' + result.attempt]);
+    expect(s.rows[1][6]).toBe('pending');
+    // The payload is pullable only with the dedicated token.
+    expect(s.app.get({ parameter: { action: 'ze_payload', attempt: result.attempt, token: 'wrong' } })).toEqual(denied);
+    expect(s.app.get({ parameter: { action: 'ze_payload', attempt: result.attempt, token: zeToken } })).toEqual({
+      from: 'rakuten@ze.gs', to: draft.to, cc: gmail, subject: draft.subject, message: draft.message,
+      inReplyTo: '', references: '',
+    });
+    // The outcome comes back through ze_report and is visible to the session.
+    expect(s.post('send_status', { attempt: result.attempt })).toEqual({ ok: true, status: 'pending' });
+    expect(s.app.post({ action: 'ze_report', attempt: result.attempt, token: 'wrong', status: 'sent' })).toEqual(denied);
+    expect(s.app.post({ action: 'ze_report', attempt: result.attempt, token: zeToken, status: 'sent' })).toEqual({ ok: true });
+    expect(s.rows[1][6]).toBe('sent');
+    expect(s.post('send_status', { attempt: result.attempt })).toEqual({ ok: true, status: 'sent' });
+    // A sent report is final: a later failure report does not overwrite it.
+    expect(s.app.post({ action: 'ze_report', attempt: result.attempt, token: zeToken, status: 'failed' })).toEqual({ ok: true });
+    expect(s.rows[1][6]).toBe('sent');
+  });
+
+  it('rejects unlisted ze senders and foreign From addresses, and sends with CC through Gmail', () => {
+    const s = setup();
+    const base = { to: 'desk@example.test', subject: '架空の件名', message: '架空の本文です' };
+    expect(s.post('prepare_compose', { ...base, from: 'unknown@ze.gs' })).toEqual({ ok: false, error: 'invalid_draft' });
+    expect(s.post('prepare_compose', { ...base, from: 'other@example.test' })).toEqual({ ok: false, error: 'invalid_draft' });
+    expect(s.post('prepare_compose', { ...base, cc: 'not-an-address' })).toEqual({ ok: false, error: 'invalid_draft' });
+    const draft = { ...base, from: gmail, cc: 'copy@example.test' };
+    const { confirmation } = s.post('prepare_compose', draft);
+    expect(s.post('confirm_compose', { ...draft, confirmation })).toEqual({ ok: true, mode: 'send', sent: true });
+    expect(s.sendEmail).toHaveBeenCalledExactlyOnceWith(base.to, base.subject, base.message, { cc: 'copy@example.test' });
+  });
+
+  it('derives the reply sender from the addressed alias and stages threading headers', () => {
+    const s = setup();
+    const prepared = s.post('prepare_reply', { messageId: 'msgze1', message: '架空の返信です' });
+    expect(prepared.preview.from).toBe('rakuten@ze.gs');
+    const result = s.post('confirm_reply', { messageId: 'msgze1', message: '架空の返信です', confirmation: prepared.confirmation });
+    expect(result.sent).toBe('pending');
+    expect(s.reply).not.toHaveBeenCalled();
+    expect(s.app.get({ parameter: { action: 'ze_payload', attempt: result.attempt, token: zeToken } })).toEqual({
+      from: 'rakuten@ze.gs', to: 'Sender Fixture <sender@example.test>', cc: '',
+      subject: 'Re: 架空の用件', message: '架空の返信です',
+      inReplyTo: 'orig-123@example.test', references: '<root-1@example.test> <orig-123@example.test>',
+    });
   });
 });

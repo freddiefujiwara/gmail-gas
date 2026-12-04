@@ -240,6 +240,14 @@ function authorizedRssQuery(event) {
 
 function doGet(event) {
   try {
+    const payload = zePayloadOutput(event);
+    if (payload) {
+      return ContentService.createTextOutput(payload).setMimeType(ContentService.MimeType.JSON);
+    }
+  } catch {
+    // A failed ze payload lookup falls through to the plain denial.
+  }
+  try {
     const mode = rssMode();
     if (mode && authorizedRssQuery(event)) {
       const bodyLimit = rssBodyLimit();
@@ -269,22 +277,80 @@ function composeMode() {
   return { mode, logId };
 }
 
+const ADDRESS_PATTERN = /^([A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*)@([A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+)$/i;
+
+function validAddress(value) {
+  const address = ADDRESS_PATTERN.exec(value);
+  return !!address && address[1].length <= 64 && value.length <= 254 &&
+    !address[2].split('.').some(part => part.length > 63);
+}
+
+// A short comma-separated address list (the CC field): the normalized
+// list, '' for an absent field, or null when invalid.
+function addressList(value) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string') return null;
+  const parts = value.split(',').map(part => part.trim()).filter(Boolean);
+  if (parts.length === 0) return '';
+  if (parts.length > 5 || parts.some(part => !validAddress(part))) return null;
+  return parts.join(', ');
+}
+
+function accountEmail() {
+  try {
+    return Session.getEffectiveUser().getEmail() || '';
+  } catch {
+    return '';
+  }
+}
+
+// The ze.gs sender addresses the owner may pick from, as full addresses.
+// The list itself lives in a script property so no alias list or
+// home-server detail is baked into this public repository.
+function zeSenderAddresses() {
+  const raw = PropertiesService.getScriptProperties().getProperty('ZE_LOCAL_PARTS');
+  if (!raw) return [];
+  return raw.split(',').map(part => part.trim().toLowerCase())
+    .filter(part => /^[a-z0-9][a-z0-9._-]{0,62}$/.test(part))
+    .map(part => part + '@ze.gs');
+}
+
+// The From field: the account address itself (sent by Gmail, as before),
+// or one of the ze.gs sender addresses (sent through the home server).
+// An absent field keeps the historical Gmail route.
+function senderChoice(value) {
+  if (value === undefined || value === null || value === '') return { from: '', route: 'gmail' };
+  if (typeof value !== 'string') return null;
+  const from = value.trim().toLowerCase();
+  if (!validAddress(from)) return null;
+  const account = accountEmail().toLowerCase();
+  if (account && from === account) return { from, route: 'gmail' };
+  if (from.endsWith('@ze.gs')) {
+    const known = zeSenderAddresses();
+    if (known.length > 0 && !known.includes(from)) return null;
+    return { from, route: 'ze' };
+  }
+  return null;
+}
+
 function composeDraft(body) {
   if (typeof body.to !== 'string' || typeof body.subject !== 'string' ||
       typeof body.message !== 'string') return null;
   const to = body.to.trim();
   const subject = body.subject.trim();
   const message = body.message;
-  const address = /^([A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*)@([A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+)$/i.exec(to);
-  if (!address || address[1].length > 64 || to.length > 254 ||
-      address[2].split('.').some(part => part.length > 63) ||
+  if (!validAddress(to) ||
       !subject || subject.length > 160 || /[\x00-\x1f\x7f]/.test(body.subject) ||
       !message.trim() || message.length > 4000 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(message)) return null;
-  return { to, subject, message };
+  const cc = addressList(body.cc);
+  if (cc === null) return null;
+  const sender = senderChoice(body.from);
+  if (!sender) return null;
+  return { to, subject, message, cc, from: sender.from, route: sender.route };
 }
 
 function composeSignature(mode, deadline, sessionToken, draft, secret) {
-  const data = JSON.stringify([mode, deadline, sessionToken, draft.to, draft.subject, draft.message]);
+  const data = JSON.stringify([mode, deadline, sessionToken, draft.to, draft.subject, draft.message, draft.cc || '', draft.from || '']);
   const mac = Utilities.computeHmacSha256Signature('gmail-gas/compose/v2:' + data, secret);
   return Utilities.base64EncodeWebSafe(mac).replace(/=+$/, '');
 }
@@ -308,6 +374,115 @@ function openSendLog(logId) {
 
 function textCell(value) {
   return "'" + value; // Treat recipient and subject as literal spreadsheet text.
+}
+
+// ------------------------------------------------------------- ze route
+// Mail whose From is a ze.gs address is sent by the home server instead
+// of Gmail: the payload is staged in the script cache under the attempt
+// id, the server pulls it (the ze_payload GET), sends it, and reports
+// the outcome back (ze_report). Every endpoint and token lives in a
+// script property; nothing about the home server is in this repository.
+const ZE_ATTEMPT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function zeSettings() {
+  const props = PropertiesService.getScriptProperties();
+  const token = props.getProperty('ZE_TOKEN');
+  const sendUrl = props.getProperty('ZE_SEND_URL');
+  const apiToken = props.getProperty('HOME_API_TOKEN');
+  if (!token || !sendUrl || !apiToken) return null;
+  return { token, sendUrl, apiToken };
+}
+
+function zeAuthorized(given) {
+  const settings = zeSettings();
+  return !!settings && typeof given === 'string' &&
+    given.length === settings.token.length && equalSignature(settings.token, given);
+}
+
+function stageZePayload(attempt, payload) {
+  CacheService.getScriptCache().put('ze:' + attempt, JSON.stringify(payload), 21600);
+}
+
+// Ask the home server to send the staged payload. A 200 only means the
+// command was accepted; the outcome arrives later via ze_report, so the
+// caller keeps the send log row 'pending' until then.
+function callZeSend(attempt) {
+  const settings = zeSettings();
+  if (!settings) return 'unknown';
+  try {
+    const response = UrlFetchApp.fetch(settings.sendUrl.replace(/\/+$/, '') + '/' + encodeURIComponent(attempt), {
+      method: 'get',
+      headers: { 'X-Api-Token': settings.apiToken },
+      muteHttpExceptions: true,
+    });
+    return response.getResponseCode() === 200 ? 'pending' : 'failed';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function zePayloadOutput(event) {
+  const attempt = event?.parameter?.attempt;
+  if (typeof attempt !== 'string' || !ZE_ATTEMPT_PATTERN.test(attempt) ||
+      !zeAuthorized(event?.parameter?.token)) return null;
+  return CacheService.getScriptCache().get('ze:' + attempt);
+}
+
+function findSendRow(sheet, attempt) {
+  const last = sheet.getLastRow();
+  if (last <= 1) return 0;
+  const matches = sheet.getRange(2, 1, last - 1, 1)
+    .createTextFinder(attempt).matchEntireCell(true).matchCase(true).findAll();
+  return matches.length > 0 ? matches[0].getRow() : 0;
+}
+
+function zeReport(body) {
+  if (!zeAuthorized(body?.token)) return { ok: false };
+  if (typeof body.attempt !== 'string' || !ZE_ATTEMPT_PATTERN.test(body.attempt) ||
+      !['sent', 'failed'].includes(body.status)) return { ok: false };
+  const config = composeMode();
+  if (!config || !config.logId) return { ok: false };
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1500)) return { ok: false };
+  try {
+    const sheet = openSendLog(config.logId);
+    const row = findSendRow(sheet, body.attempt);
+    if (!row) return { ok: false };
+    const state = sheet.getRange(row, SEND_LOG_COLUMNS.length).getValues()[0][0];
+    if (state === 'sent') return { ok: true }; // Idempotent: a sent report is final.
+    sheet.getRange(row, SEND_LOG_COLUMNS.length).setValue(body.status);
+    SpreadsheetApp.flush();
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// Session-authenticated: the /gmail screen polls this after a ze-route
+// send to learn the outcome recorded by ze_report.
+function sendStatus(body) {
+  if (typeof body.attempt !== 'string' || !ZE_ATTEMPT_PATTERN.test(body.attempt)) return { ok: false };
+  const config = composeMode();
+  if (!config || !config.logId) return { ok: false };
+  const sheet = openSendLog(config.logId);
+  const row = findSendRow(sheet, body.attempt);
+  if (!row) return { ok: false, error: 'not_found' };
+  return { ok: true, status: String(sheet.getRange(row, SEND_LOG_COLUMNS.length).getValues()[0]?.[0] || '') };
+}
+
+function threadHeadersOf(message) {
+  let raw = '';
+  try { raw = message.getRawContent() || ''; } catch { raw = ''; }
+  const header = name => {
+    const match = new RegExp('^' + name + ':[ \\t]*([^\\r\\n]+(?:\\r?\\n[ \\t]+[^\\r\\n]+)*)', 'mi').exec(raw);
+    return match ? match[1].replace(/\r?\n[ \t]+/g, ' ').trim() : '';
+  };
+  const messageId = header('Message-ID').replace(/^<|>$/g, '');
+  const references = header('References');
+  return {
+    inReplyTo: messageId,
+    references: [references, messageId ? '<' + messageId + '>' : ''].filter(Boolean).join(' '),
+  };
 }
 
 function dispatchCompose(draft, proof, settings, config, deadline) {
@@ -337,10 +512,19 @@ function dispatchCompose(draft, proof, settings, config, deadline) {
     // Reserve durably before calling Gmail; a crash leaves a conservative refusal.
     SpreadsheetApp.flush();
     let state = 'sent';
-    try {
-      GmailApp.sendEmail(draft.to, draft.subject, draft.message);
-    } catch {
-      state = 'unknown';
+    if (draft.route === 'ze') {
+      stageZePayload(proof, {
+        from: draft.from, to: draft.to, cc: draft.cc, subject: draft.subject, message: draft.message,
+        inReplyTo: '', references: '',
+      });
+      state = callZeSend(proof);
+    } else {
+      try {
+        if (draft.cc) GmailApp.sendEmail(draft.to, draft.subject, draft.message, { cc: draft.cc });
+        else GmailApp.sendEmail(draft.to, draft.subject, draft.message);
+      } catch {
+        state = 'unknown';
+      }
     }
     try {
       if (sheet.getRange(row, 1).getValues()[0]?.[0] !== proof) return unknown;
@@ -349,6 +533,8 @@ function dispatchCompose(draft, proof, settings, config, deadline) {
     } catch {
       return unknown;
     }
+    if (state === 'pending') return { ok: true, mode: 'send', sent: 'pending', attempt: proof };
+    if (state === 'failed') return { ok: false, error: 'delivery_failed' };
     return state === 'sent' ? { ok: true, mode: 'send', sent: true } : unknown;
   } finally {
     lock.releaseLock();
@@ -359,7 +545,7 @@ function runCompose(body, session, settings, now) {
   const config = composeMode();
   if (!config) return { ok: false };
   const { mode } = config;
-  if (body.action === 'compose_status') return { ok: true, mode };
+  if (body.action === 'compose_status') return { ok: true, mode, account: accountEmail(), zeSenders: zeSenderAddresses() };
   const draft = composeDraft(body);
   if (!draft) return { ok: false, error: 'invalid_draft' };
   if (body.action === 'prepare_compose') {
@@ -432,14 +618,34 @@ function replyDraft(body) {
   const message = body.message;
   if (!message.trim() || message.length > 4000 ||
       /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(message)) return null;
-  return { messageId: body.messageId, message };
+  const cc = addressList(body.cc);
+  if (cc === null) return null;
+  const sender = senderChoice(body.from);
+  if (!sender) return null;
+  return { messageId: body.messageId, message, cc, from: sender.from, route: sender.route };
+}
+
+// When the client does not pick a sender for a reply, answer from the
+// ze.gs alias the original mail was addressed to, when there is one:
+// that is the address the correspondent already uses for the owner.
+function deriveReplySender(message) {
+  let haystack = '';
+  try {
+    haystack = ((message.getTo() || '') + ',' + (message.getCc() || '')).toLowerCase();
+  } catch {
+    return '';
+  }
+  const known = zeSenderAddresses();
+  const candidates = known.length > 0 ? known :
+    [...haystack.matchAll(/([a-z0-9][a-z0-9._-]{0,62}@ze\.gs)/g)].map(match => match[1]);
+  return candidates.find(address => haystack.includes(address)) || '';
 }
 
 // The proof binds the reply to the message it answers: the recipient
 // and subject are re-derived from that message on the server at both
 // prepare and confirm time, never taken from the client.
 function replySignature(mode, deadline, sessionToken, draft, target, secret) {
-  const data = JSON.stringify([mode, deadline, sessionToken, draft.messageId, target.to, target.subject, draft.message]);
+  const data = JSON.stringify([mode, deadline, sessionToken, draft.messageId, target.to, target.subject, draft.message, draft.cc || '', draft.from || '']);
   const mac = Utilities.computeHmacSha256Signature('gmail-gas/reply/v1:' + data, secret);
   return Utilities.base64EncodeWebSafe(mac).replace(/=+$/, '');
 }
@@ -471,10 +677,20 @@ function dispatchReply(draft, target, proof, settings, config, deadline) {
     // Reserve durably before calling Gmail; a crash leaves a conservative refusal.
     SpreadsheetApp.flush();
     let state = 'sent';
-    try {
-      target.message.reply(draft.message);
-    } catch {
-      state = 'unknown';
+    if (draft.route === 'ze') {
+      const headers = threadHeadersOf(target.message);
+      stageZePayload(proof, {
+        from: draft.from, to: target.to, cc: draft.cc, subject: target.subject, message: draft.message,
+        inReplyTo: headers.inReplyTo, references: headers.references,
+      });
+      state = callZeSend(proof);
+    } else {
+      try {
+        if (draft.cc) target.message.reply(draft.message, { cc: draft.cc });
+        else target.message.reply(draft.message);
+      } catch {
+        state = 'unknown';
+      }
     }
     try {
       if (sheet.getRange(row, 1).getValues()[0]?.[0] !== proof) return unknown;
@@ -483,6 +699,8 @@ function dispatchReply(draft, target, proof, settings, config, deadline) {
     } catch {
       return unknown;
     }
+    if (state === 'pending') return { ok: true, mode: 'send', sent: 'pending', attempt: proof };
+    if (state === 'failed') return { ok: false, error: 'delivery_failed' };
     return state === 'sent' ? { ok: true, mode: 'send', sent: true } : unknown;
   } finally {
     lock.releaseLock();
@@ -499,12 +717,16 @@ function runReply(body, session, settings, now) {
   const message = loadMessage(draft.messageId);
   if (!message) return { ok: false, error: 'not_found' };
   const target = { message, to: message.getFrom() || '', subject: replySubjectOf(message.getSubject()) };
+  if (!draft.from) {
+    const derived = deriveReplySender(message);
+    if (derived) { draft.from = derived; draft.route = 'ze'; }
+  }
   if (body.action === 'prepare_reply') {
     const deadline = Math.min(now + COMPOSE_CONFIRM_WINDOW_MS, Date.parse(session.expiresAt));
     const mac = replySignature(mode, deadline, body.sessionToken, draft, target, settings.secret);
     return {
       ok: true, mode,
-      preview: { to: target.to, subject: target.subject, message: draft.message },
+      preview: { to: target.to, subject: target.subject, message: draft.message, from: draft.from, cc: draft.cc },
       confirmation: deadline + '.' + mac,
     };
   }
@@ -892,8 +1114,9 @@ function doPost(event) {
     const body = JSON.parse(text);
     if (BRIDGE_PREVIEW_ACTIONS.includes(body?.action)) return authOutput(bridgePreview(body));
     if (BRIDGE_ACTIONS.includes(body?.action)) return authOutput(bridgeLive(body));
+    if (body?.action === 'ze_report') return authOutput(zeReport(body));
     if (text.length > MAX_AUTH_BODY_LENGTH) return authOutput({ ok: false });
-    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
+    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', 'send_status', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });
     }
     const settings = authSettings();
@@ -913,6 +1136,9 @@ function doPost(event) {
       }
       if (session && body.action === 'issue_share_link') {
         return authOutput(issueShareLink(session, now));
+      }
+      if (session && body.action === 'send_status') {
+        return authOutput(sendStatus(body));
       }
       if (session) return authOutput(READ_ACTIONS.includes(body.action)
         ? runRead(body)
