@@ -1379,6 +1379,117 @@ function bridgeLive(body) {
   }
 }
 
+// ------------------------------------------------------- Withings login code
+
+// Narrow internal lookup for the home server's Withings scraper: it
+// can only ask for the newest login code from the one known Withings
+// login mail (fixed recipient, sender, and subject, checked again on
+// each message below). The caller supplies only a dedicated token and
+// the moment it triggered the login. The response carries the code
+// and the mail's date, never the subject, sender, or body, and the
+// lookup is read-only (no read-marking or archiving). This is
+// deliberately not a general mail search for the home server.
+const WITHINGS_RECIPIENT = 'withings@ze.gs';
+const WITHINGS_SENDER = 'community@email-ws.withings.com';
+const WITHINGS_SUBJECT = 'Here is your temporary login code';
+const WITHINGS_CODE_WINDOW_MS = 15 * 60 * 1000;
+const WITHINGS_THREAD_SEARCH_LIMIT = 5;
+const WITHINGS_BODY_LIMIT = 20000;
+const WITHINGS_SEARCH_QUERY = 'to:' + WITHINGS_RECIPIENT +
+  ' from:' + WITHINGS_SENDER +
+  ' subject:"' + WITHINGS_SUBJECT + '" newer_than:1d';
+
+function withingsTokenOk(body) {
+  const token = PropertiesService.getScriptProperties().getProperty('WITHINGS_CODE_TOKEN');
+  const provided = body.token;
+  return typeof token === 'string' && typeof provided === 'string' &&
+    token.length >= 32 && token.length <= 512 && provided.length >= 32 && provided.length <= 512 &&
+    equalSignature(sessionSignature('withings-code/v1', token), sessionSignature('withings-code/v1', provided));
+}
+
+// The caller states when it triggered the login, so a code mail older
+// than that can never be the answer. The window is short and the
+// timestamp must not be in the future; anything else is rejected
+// before Gmail is touched.
+function withingsSince(value, now) {
+  if (typeof value !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  const since = Date.parse(value);
+  return Number.isFinite(since) && since <= now && now - since <= WITHINGS_CODE_WINDOW_MS
+    ? since : null;
+}
+
+// The whole address must match, not just a prefix of it, so an
+// address that merely starts with the fixed one does not pass.
+function withingsAddressOf(value) {
+  const text = String(value ?? '').trim().toLowerCase();
+  const angled = text.match(/<([^<>]+)>/);
+  return angled ? angled[1].trim() : text;
+}
+
+function withingsSenderOk(from) {
+  return withingsAddressOf(from) === WITHINGS_SENDER;
+}
+
+function withingsSubjectOk(subject) {
+  return String(subject ?? '').trim().toLowerCase() === WITHINGS_SUBJECT.toLowerCase();
+}
+
+function withingsRecipientOk(message) {
+  return [message.getTo(), message.getCc()].join(',')
+    .split(',').some(part => withingsAddressOf(part) === WITHINGS_RECIPIENT);
+}
+
+// The known login mail puts the code on its own right after this
+// exact phrase. Nothing else in the mail is treated as a code, so a
+// year, a date, or another number elsewhere cannot be picked up. The
+// code's digit count is not confirmed, so accept 4-8 digits.
+function extractWithingsCode(body) {
+  const text = String(body ?? '').slice(0, WITHINGS_BODY_LIMIT)
+    .replace(/[０-９]/g, digit => String('０１２３４５６７８９'.indexOf(digit)));
+  const match = text.match(
+    /Or copy\/paste this temporary login code:(?:[ \t]+(\d{4,8})[ \t]*(?=\r?\n|$)|[ \t]*\r?\n(?:[ \t]*\r?\n){0,2}[ \t]*(\d{4,8})[ \t]*(?=\r?\n|$))/i);
+  return match ? (match[1] || match[2]) : null;
+}
+
+function withingsLoginCode(body, now) {
+  if (!withingsTokenOk(body)) return { ok: false };
+  const since = withingsSince(body.since, now);
+  if (since === null) return { ok: false, error: 'invalid_request' };
+  let threads;
+  try {
+    threads = GmailApp.search(WITHINGS_SEARCH_QUERY, 0, WITHINGS_THREAD_SEARCH_LIMIT);
+  } catch {
+    return { ok: false, error: 'search_failed' };
+  }
+  let best = null;
+  for (const thread of threads || []) {
+    let messages;
+    try {
+      messages = thread.getMessages();
+    } catch {
+      continue;
+    }
+    for (const message of messages || []) {
+      try {
+        const date = message.getDate();
+        const time = date ? date.getTime() : NaN;
+        if (!Number.isFinite(time) || time < since) continue;
+        if (best && time <= best.time) continue;
+        if (!withingsSenderOk(message.getFrom()) || !withingsRecipientOk(message) ||
+            !withingsSubjectOk(message.getSubject())) continue;
+        const code = extractWithingsCode(message.getPlainBody());
+        if (code) best = { code, time };
+      } catch {
+        // Skip a message that cannot be read instead of failing the lookup.
+      }
+    }
+  }
+  return best
+    ? { ok: true, code: best.code, received_at: new Date(best.time).toISOString() }
+    : { ok: false, error: 'not_found' };
+}
+
 // Share link sign-in, in the same shape as the other apps'
 // temporary share links: the token travels in the link's #share=
 // fragment and reaches this backend as the share_token field. A
@@ -1430,6 +1541,9 @@ function doPost(event) {
     if (BRIDGE_ACTIONS.includes(body?.action)) return authOutput(bridgeLive(body));
     if (body?.action === 'ze_report') return authOutput(zeReport(body));
     if (text.length > MAX_AUTH_BODY_LENGTH) return authOutput({ ok: false });
+    if (body?.action === 'withings_login_code') {
+      return authOutput(withingsLoginCode(body, Date.now()));
+    }
     if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', 'send_status', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });
     }

@@ -1530,3 +1530,167 @@ describe('list cache (lazy CacheService views) and batch metadata', () => {
     expect(threadFetches()).toBe(2);
   });
 });
+
+describe('Withings login code lookup', () => {
+  const token = 'fixture-withings-token-not-real-123456';
+  const since = new Date(now - 60_000).toISOString();
+  const query = 'to:withings@ze.gs from:community@email-ws.withings.com ' +
+    'subject:"Here is your temporary login code" newer_than:1d';
+
+  function message(overrides = {}) {
+    return {
+      from: 'Withings <community@email-ws.withings.com>',
+      to: 'withings@ze.gs',
+      cc: '',
+      subject: 'Here is your temporary login code',
+      date: new Date(now - 30_000),
+      body: 'Hello,\n\nOr copy/paste this temporary login code:\n\n123456\n\nWithings',
+      getFrom() { return this.from; },
+      getTo() { return this.to; },
+      getCc() { return this.cc; },
+      getSubject() { return this.subject; },
+      getDate() { return this.date; },
+      getPlainBody() { return this.body; },
+      ...overrides,
+    };
+  }
+  function setup(messages) {
+    const threads = messages.map(m => ({
+      getMessages: () => [m], markRead: vi.fn(), moveToArchive: vi.fn(),
+    }));
+    const search = vi.fn(() => threads);
+    const app = fixture({ GmailApp: { search } });
+    app.properties.WITHINGS_CODE_TOKEN = token;
+    return { app, search, threads };
+  }
+  const request = (overrides = {}) => ({ action: 'withings_login_code', token, since, ...overrides });
+  const codeBody = code => 'Or copy/paste this temporary login code:\n' + code + '\n';
+
+  it('returns only the newest matching code, with the fixed search, ignoring caller filters', () => {
+    const older = message({ date: new Date(now - 50_000), body: codeBody('111111') });
+    const newer = message({ date: new Date(now - 10_000), body: codeBody('222222') });
+    const otherSubject = message({
+      date: new Date(now - 5_000), subject: 'Your Withings receipt', body: codeBody('333333'),
+    });
+    const { app, search, threads } = setup([older, otherSubject, newer]);
+    delete app.properties.GOOGLE_CLIENT_ID;
+    const result = app.post(request({ recipient: 'other@example.test', query: 'in:anywhere' }));
+    expect(result).toEqual({
+      ok: true, code: '222222', received_at: new Date(now - 10_000).toISOString(),
+    });
+    expect(search).toHaveBeenCalledExactlyOnceWith(query, 0, 5);
+    const text = JSON.stringify(result);
+    expect(text).not.toContain('temporary login code');
+    expect(text).not.toContain('community@email-ws.withings.com');
+    expect(text).not.toContain(token);
+    for (const thread of threads) {
+      expect(thread.markRead).not.toHaveBeenCalled();
+      expect(thread.moveToArchive).not.toHaveBeenCalled();
+    }
+  });
+
+  it('fails closed without the dedicated token, and does not accept the bridge token', () => {
+    const { app, search } = setup([message()]);
+    app.properties.API_TOKEN = token;
+    delete app.properties.WITHINGS_CODE_TOKEN;
+    expect(app.post(request())).toEqual(denied);
+    app.properties.WITHINGS_CODE_TOKEN = token;
+    for (const attempt of [undefined, 'x'.repeat(40), 'short', 'x'.repeat(513), 123456]) {
+      expect(app.post(request({ token: attempt }))).toEqual(denied);
+    }
+    app.properties.WITHINGS_CODE_TOKEN = 'short';
+    expect(app.post(request({ token: 'short' }))).toEqual(denied);
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it('requires a since within the last 15 minutes, with a timezone', () => {
+    const { app, search } = setup([message()]);
+    const invalid = [
+      undefined, null, 123, 'not-a-date', '2026-12-06 21:00:00',
+      new Date(now - 60_000).toISOString().slice(0, 19),
+      new Date(now + 1_000).toISOString(),
+      new Date(now - 15 * 60_000 - 1).toISOString(),
+    ];
+    for (const value of invalid) {
+      expect(app.post(request({ since: value }))).toEqual({ ok: false, error: 'invalid_request' });
+    }
+    expect(search).not.toHaveBeenCalled();
+    const jst = new Date(now - 60_000 + 9 * 3_600_000).toISOString().replace('Z', '+09:00');
+    expect(app.post(request({ since: jst })).ok).toBe(true);
+  });
+
+  it('accepts a mail exactly at the window edge and excludes older mail', () => {
+    const edge = new Date(now - 15 * 60_000);
+    const atEdge = setup([message({ date: edge })]);
+    expect(atEdge.app.post(request({ since: edge.toISOString() }))).toEqual({
+      ok: true, code: '123456', received_at: edge.toISOString(),
+    });
+    const old = setup([message({ date: new Date(now - 120_000) })]);
+    expect(old.app.post(request())).toEqual({ ok: false, error: 'not_found' });
+    const empty = setup([]);
+    expect(empty.app.post(request())).toEqual({ ok: false, error: 'not_found' });
+  });
+
+  it.each([
+    { from: 'Withings <noreply@withings.com>' },
+    { from: 'Withings <community@email-ws.withings.com.evil.example>' },
+    { from: 'community@email-ws.withings.com@evil.example' },
+    { to: 'other@ze.gs' },
+    { to: 'withings@ze.gs.evil.example' },
+    { subject: 'Here is your temporary login code!' },
+    { subject: 'Re: Here is your temporary login code' },
+  ])('rejects mail outside the fixed sender, recipient, or subject: %j', overrides => {
+    const { app } = setup([message(overrides)]);
+    expect(app.post(request())).toEqual({ ok: false, error: 'not_found' });
+  });
+
+  it('accepts the fixed recipient in Cc', () => {
+    const { app } = setup([message({ to: 'owner@example.test', cc: 'Withings <withings@ze.gs>' })]);
+    expect(app.post(request()).code).toBe('123456');
+  });
+
+  it.each([
+    ['Or copy/paste this temporary login code: 123456\n', '123456'],
+    ['Or copy/paste this temporary login code:\r\n\r\n1234\r\n', '1234'],
+    ['In 2026 you asked to log in.\nOr copy/paste this temporary login code:\n\n\n87654321\n© 2026', '87654321'],
+    ['Or copy/paste this temporary login code:\n１２３４５６\n', '123456'],
+  ])('extracts the code right after the known phrase: %j', (body, code) => {
+    const { app } = setup([message({ body })]);
+    expect(app.post(request()).code).toBe(code);
+  });
+
+  it.each([
+    'Your login code is 123456.',
+    '123456\n',
+    'Or copy/paste this temporary login code:\n123456 expires soon\n',
+    'Or copy/paste this temporary login code:\n123\n',
+    'Or copy/paste this temporary login code:\n123456789\n',
+    'Or copy/paste this temporary login code:\n123-456\n',
+    'Or copy and paste this temporary login code:\n123456\n',
+    'Or copy/paste this temporary login code:\n\n\n\n123456\n',
+  ])('does not extract a code from other wording: %j', body => {
+    const { app } = setup([message({ body })]);
+    expect(app.post(request())).toEqual({ ok: false, error: 'not_found' });
+  });
+
+  it('skips unreadable messages and reports a search failure without details', () => {
+    const broken = message({
+      date: new Date(now - 5_000),
+      getPlainBody() { throw new Error('mail detail must not leak'); },
+    });
+    const { app } = setup([broken, message()]);
+    expect(app.post(request()).code).toBe('123456');
+
+    const failing = setup([message()]);
+    failing.search.mockImplementation(() => { throw new Error('gmail detail must not leak'); });
+    const result = failing.app.post(request());
+    expect(result).toEqual({ ok: false, error: 'search_failed' });
+    expect(JSON.stringify(result)).not.toContain('gmail detail');
+  });
+
+  it('rejects an oversized body before searching', () => {
+    const { app, search } = setup([message()]);
+    expect(app.post(request({ padding: 'x'.repeat(13_000) }))).toEqual(denied);
+    expect(search).not.toHaveBeenCalled();
+  });
+});
