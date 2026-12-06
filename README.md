@@ -1,92 +1,96 @@
 # gmail-gas
 
-社用携帯（ブラウザのみ利用可・Google 系は会社アカウント必須）から個人 Gmail を使うための GAS です。
+This Google Apps Script project lets you use personal Gmail from a work phone that has only a browser and requires a work account for Google services.
 
-- メール投稿画面（フロントは freddiefujiwara.com/gmail/）
-- 新着メールの RSS 出力（/reader で読む）
-- ai-gas 向けの内部 API（Muse とのやり取りの Gmail 送受信を担当）
+- Write email at freddiefujiwara.com/gmail/.
+- Read new mail as RSS in /reader.
+- Give ai-gas an internal API to send and receive Gmail messages for conversations with Muse.
 
-認証は Google サインインの ID トークンを GAS 側で検証し、許可リスト（スクリプトプロパティ `ALLOWED_EMAILS`）と照合します。許可外は fail closed です。
+The server checks the Google Sign-In ID token and matches the email address against the `ALLOWED_EMAILS` script property. It denies access to accounts outside the list.
 
-## 構成
+## Build and deploy
 
-- 本番・ステージングともスプレッドシートへのコンテナバインド
-- `src/Code.js` を `build.js` で `dist/Code.gs` に変換し、clasp で push
-- CI（Node CI）：main へのマージで本番、それ以外のブランチ push でステージングへデプロイ
+- The production and staging scripts are each bound to a spreadsheet.
+- `build.js` turns `src/Code.js` into `dist/Code.gs`. Use clasp to push the build.
+- Node CI deploys to production on merges to main. Pushes to other branches deploy to staging.
 
-## 状態
+## Set up and check sign-in
 
-Google サインインとセッション認可の実装段階です。メール操作は未実装です。
+The first rollout covered Google Sign-In and session checks only. That step did not turn on mail access, RSS, or the internal API. The sections below explain how the mail features work.
 
-## 認証の設定・検証
+- Set `GOOGLE_CLIENT_ID` in each environment's script properties. Use the Google OAuth web client ID for that environment's frontend. Do not put email addresses or secrets in the repository.
+- `ALLOWED_EMAILS` is a list of full email addresses. Use commas, newlines, or spaces to separate them. For an address outside Gmail, the server also checks that the Google Workspace account is on the same domain.
+- Use a different random `SESSION_SECRET` of at least 32 bytes in each environment. You can store it in Base64. Changing it ends all sessions in that environment. If you remove an account from the list, the next access check denies it.
+- The server uses Google's public keys to check the ID token's RS256 signature. It also checks the issuer, client, expiry time, and verified email address. It does not create a session if it cannot get the keys or the setup is incomplete.
 
-- 本番・ステージングのスクリプトプロパティに、それぞれのフロントが使う Google OAuth ウェブクライアントの ID を `GOOGLE_CLIENT_ID` として設定します。メールアドレスとシークレットはリポジトリに記載しません。
-- `ALLOWED_EMAILS` はメールアドレスの完全一致リストです（カンマ、改行、空白区切り）。Gmail 以外は同じドメインの Google Workspace アカウントであることも確認します。
-- `SESSION_SECRET` は環境ごとに独立した、ランダムな32バイト以上の値を使います（Base64等で保存可）。変更するとその環境のセッションがすべて無効になります。リストからアカウントを外した場合も、次の認可時に拒否します。
-- Google の公開鍵で ID トークンの RS256 署名を検証し、発行元、対象クライアント、有効期限、確認済みアドレスを照合します。公開鍵の取得失敗や設定不足ではセッションを発行しません。
-
-| API | JSON 本文 | 成功 |
+| API | JSON body | Success response |
 | --- | --- | --- |
 | POST | `{"action":"exchange_session","idToken":"…"}` | `{ok:true, sessionToken, expiresAt}` |
 | POST | `{"action":"validate_session","sessionToken":"…"}` | `{ok:true, expiresAt}` |
 
-スクリプトの入口は未認証・不正なリクエストや未実装の操作には `{"ok":false}` のみを返します。Apps Script Content Service はリダイレクトするため、クライアントはリダイレクトを追い、HTTP ステータスではなく JSON の `ok` を見ます。ブラウザから JSON 本文を送る場合は `Content-Type: text/plain;charset=UTF-8` とし、トークンは URL やログに載せないでください。
+The script returns only `{"ok":false}` for unauthenticated or invalid requests and unsupported actions. Apps Script Content Service redirects the request. Follow that redirect and check `ok` in the JSON rather than the HTTP status. When sending JSON from a browser, use `Content-Type: text/plain;charset=UTF-8`. Do not put tokens in URLs or logs.
 
-本番へマージする前に、ステージングの `/exec` が匿名で到達できること、許可リスト内の社用・私用アカウントだけが認証できること、許可外と無効なトークンが拒否されることを確認します。メールの読み書き・RSS・内部 API はこの段階では有効になりません。
+Before merging a production change, check that anonymous users can reach the staging `/exec`, that only the listed work and personal accounts can sign in, and that unlisted accounts and invalid tokens are rejected.
 
-## RSS（架空メール／実メール）
+## RSS: test mail and real mail
 
-- GET `?o=rss&token=…`: `RSS_TOKEN` で認可。URLはサーバー側だけで扱い、Readerの共通非公開フィード経路で扱い、共有フィード・取得プロキシ・ログには登録しません。
-- 件名・差出人・日時・本文を返します。メッセージごとの GUID は Gmail のメッセージ ID で固定で、再取得しても同じ項目として扱われます。メール本文は HTML として実行されない形で返します。各アイテムのリンクは /gmail/ の詳細画面（`?m=<メッセージID>`、要ログイン）です。
-- スクリプトプロパティ `RSS_MODE` が未設定のときは拒否します（fail closed）。
-  - `RSS_MODE=fixture`：同じ2件の架空メールを返します。Gmail には触れません。
-  - `RSS_MODE=live`：実際の受信メールを読み取り専用で返します。検索とメッセージの取得だけを行い、既読化・アーカイブ等の状態変更はしません。
-    - `RSS_SCOPE`：既定は未読のみ（`in:inbox is:unread`）。`inbox` で受信トレイ全体。
-    - `RSS_BODY`：既定は抜粋（500字）。`full` で取得上限4,000字まで。
-    - 取得は最大20スレッド、各スレッドの最新メッセージのみ。読めないメッセージは読み飛ばします。
+- GET `?o=rss&token=…` requires `RSS_TOKEN`. Keep the URL on the server and use Reader's standard private feed path. Do not add it to shared feeds, the fetch proxy, or logs.
+- RSS includes the subject, sender, date, and body. Each item's GUID stays the same because it uses the Gmail message ID. The body cannot run as HTML. Item links open the /gmail/ detail view (`?m=<メッセージID>`), which requires sign-in.
+- Set the `RSS_MODE` script property to enable RSS. The endpoint denies access if the property is not set.
+  - `RSS_MODE=fixture` always returns the same two sample messages. It does not access Gmail.
+  - `RSS_MODE=live` reads real mail. It only searches for and opens messages. It does not mark them as read or archive them.
+    - `RSS_SCOPE` defaults to unread inbox mail (`in:inbox is:unread`). Set it to `inbox` to include the whole inbox.
+    - `RSS_BODY` defaults to a 500-character preview. Set it to `full` for up to 4,000 characters.
+    - The feed checks up to 20 threads and uses only the newest message in each. It skips messages it cannot read.
 
-## メール作成と送信
+## Write and send mail
 
-- ステージングは `COMPOSE_MODE=preview` で模擬確認できます。メールを送信・保存しません。
-- 実送信は既定で無効です。明示的に `COMPOSE_MODE=send` と、環境専用の監査シートID `COMPOSE_SEND_LOG_ID` が設定された場合だけ有効です。宛先はフォームで自由に指定します（2026年11月29日に本人が決定）。送信は許可アカウントでのログイン、送信前確認（prepare/confirm）、送信ログによる二重送信防止を前提とします。ステージングの画面は preview 専用です。
-- 実送信時は確認内容を変更できず、送信前にシートに処理中を記録します。同じ確認の再試行や短時間の同一入力は二重送信しません。結果不明のときは自動再送せず、Gmailの送信済みを確認します。監査には本文を書きません。
-- 作成・返信とも `cc`（カンマ区切りで最大5件）と `from` を指定できます。`from` がアカウントのアドレスなら従来どおり Gmail から送り、`from` が ze.gs のアドレスなら自宅サーバー経由で送ります（下記）。返信で `from` を省略した場合は、元のメールの宛先に含まれる ze.gs アドレスを差出人にします。
+- Use `COMPOSE_MODE=preview` in staging to try the flow without sending or saving mail. The staging screen supports preview only.
+- Sending is off by default. To turn it on, set `COMPOSE_MODE=send` and `COMPOSE_SEND_LOG_ID` to the audit sheet ID for that environment. The form lets the sender choose the recipient, as decided on November 29, 2026. The sender must sign in with an allowed account and confirm before sending (prepare/confirm). The send log helps prevent duplicate mail.
+- After confirmation, you cannot change the mail. The app records that sending is in progress before it tries to send. Retrying the same confirmation, or submitting the same input again soon, does not send a duplicate. If the result is not known, the app does not retry on its own. Check Gmail's Sent folder. The audit log does not store the body.
+- New mail and replies support `cc` (a comma-separated list of up to five addresses) and `from`. If `from` is the Gmail account's address, the app sends from Gmail. If it is a ze.gs address, the app sends through the home server. If you leave out `from` in a reply, the app uses a ze.gs address from the original message's recipients.
 
-## 自宅サーバー経由の送信（ze 経由）
+## Send through the home server
 
-差出人に ze.gs のアドレスを選んだメールは、GmailApp では送らず、自宅サーバーの送信コマンドに渡します。
+If you pick a ze.gs sender address, the app gives the message to a send command on the home server instead of using GmailApp.
 
-- 流れ：送信確定時にペイロード（差出人・宛先・CC・件名・本文・スレッド用ヘッダー）をスクリプトキャッシュへ attempt_id（送信ログの試行ID）で置き、サーバーのコマンド URL を叩きます。サーバーは `GET ?action=ze_payload&attempt=<id>&token=<専用トークン>` でペイロードを取りに来て送信し、結果を `ze_report`（POST、`{attempt, token, status: 'sent'|'failed'}`）で戻します。送信ログの状態は報告で確定し、画面は `send_status`（要セッション）で照会します。報告が来ない間は `pending` のままで、再送はしません。
-- 必要なスクリプトプロパティ（未設定の間は ze 経由の送信は結果不明として扱い、自動では Gmail 経由に切り替えません）：
-  - `ZE_TOKEN`：ze_payload / ze_report 共通の専用トークン
-  - `ZE_SEND_URL`：サーバーの送信コマンドの URL
-  - `HOME_API_TOKEN`：コマンド呼び出し時の `X-Api-Token` ヘッダーの値
-  - `ZE_LOCAL_PARTS`：差出人に使える ze.gs のローカルパート（カンマ区切り）。未設定のときは形式が正しい ze.gs アドレス全般を受け付けます
-- サーバー側でも、登録済みのアドレスでなければ送信されません。
+1. On confirmation, the app puts the sender, recipients, CC, subject, body, and thread headers in the script cache under attempt_id (the send log's attempt ID). It then calls the server's command URL.
+2. The server gets the message with `GET ?action=ze_payload&attempt=<id>&token=<専用トークン>` and sends it.
+3. The server reports the result with `ze_report` (POST, `{attempt, token, status: 'sent'|'failed'}`). The report sets the final send status. The frontend checks it with `send_status`, which needs a session. If there is no report, the status stays `pending` and the app does not retry.
 
-## メール詳細と返信
+Set these script properties. Without this setup, the send result through ze is unknown. The app does not switch to Gmail on its own.
 
-- `message_detail`（要セッション）：メッセージ ID で1件の詳細（件名・差出人・宛先・日時・本文テキスト全文、取得上限100,000字）を読み取り専用で返します。既読化などの状態変更はしません。Reader の記事リンクから /gmail/ の詳細画面が使います。
-- `prepare_reply` / `confirm_reply`（要セッション）：元のメッセージへの返信です。宛先と件名は元のメッセージからサーバー側で導出し、確認の署名に対象メッセージ ID ごと結び付けます。送信の前提（`COMPOSE_MODE=send` と監査シート、prepare/confirm、二重送信防止、本文を監査に残さない）はメール作成と同じで、監査の source は `reply` です。
+- `ZE_TOKEN`: the token for both ze_payload and ze_report.
+- `ZE_SEND_URL`: the URL of the home server's send command.
+- `HOME_API_TOKEN`: the value sent in the `X-Api-Token` header when calling that command.
+- `ZE_LOCAL_PARTS`: a comma-separated list of the parts before the @ sign in allowed ze.gs sender addresses. If it is not set, the app accepts any well-formed ze.gs address. The home server still sends only from addresses registered there.
 
-## メール検索とスレッド詳細（読み取り専用）
+## Read and reply to a message
 
-- `search_threads`（要セッション）：`{query, page}` でスレッド単位に検索します。検索範囲の既定は全メールで、入力したクエリは Gmail の検索演算子としてそのまま渡します（受信トレイへの暗黙の絞り込みはしません）。空クエリは `in:anywhere -in:spam -in:trash`（本家 Gmail の「すべてのメール」相当）になります。1ページ10件で、返却はメタ情報のみ（件名・差出人・日時・最新メッセージの抜粋100字・件数・未読・添付有無）です。本文は返しません。
-- `thread_detail`（要セッション）：スレッド内の全メッセージ（件名・差出人・宛先・日時・本文テキスト全文、取得上限は詳細と同じ100,000字）と添付のメタ情報（名前・種類・サイズ）を返します。添付ファイル自体は返しません。
-- どちらも読み取り専用で、既読化・アーカイブ等の状態変更はしません。読めないスレッドは読み飛ばし、検索自体の失敗は `search_failed` を返します。
+Both actions need a session.
 
-## 一覧キャッシュ
+- `message_detail` reads a message by ID. It returns the subject, sender, recipients, date, and up to 100,000 characters of plain text. It does not mark the message as read or make other changes. /gmail/ uses it when you open a link from Reader.
+- `prepare_reply` and `confirm_reply` send a reply to the original message. The server gets the recipient and subject from that message and ties its ID to the confirmation signature. Replies follow the same rules as new mail: `COMPOSE_MODE=send`, an audit sheet, prepare and confirm steps, no duplicate sends, and no message body in the audit log. The audit source is `reply`.
 
-一覧（search_threads）のうち、チップの4ビュー（すべて／受信トレイ／未読／添付あり）は CacheService に10分間だけ置く（遅延キャッシュ）。
+## Search and read threads
 
-- 初回の検索がライブ取得して結果を保存し、10分以内の再表示はキャッシュから返す。裏での定期更新はしない
-- 対象外の検索・期限切れ・`fresh: true` の明示がある場合はライブ検索する（fresh の結果は保存し直す）
-- スレッド要約の取得は Gmail API のバッチエンドポイントで1回にまとめる（fetchAll は中の件数分だけ UrlFetch を消費するため）。バッチが失敗した場合は fetchAll にフォールバックする
-- 背景：UrlFetch の日次上限（20,000回）はアカウント全体で共有される。定期更新方式のキャッシュ（初版：5分間隔・最大40ページ）は2026年12月5日に上限を使い切り、他のアプリまで巻き込んで失敗したため、遅延方式に改めた
+Both actions need a session and are read-only. They do not mark mail as read or archive it. The server skips threads it cannot read. If the search itself fails, it returns `search_failed`.
 
-## 共有リンク
+- `search_threads` takes `{query, page}` and searches by thread. By default it searches all mail, not just the inbox, and passes your query to Gmail as typed. If the query is empty, it uses `in:anywhere -in:spam -in:trash`, like Gmail's All Mail. Each page has 10 threads. The response contains the subject, sender, date, a 100-character preview of the newest message, message count, unread status, and whether the thread has attachments. It does not include full message bodies.
+- `thread_detail` returns every message in the thread, with the subject, sender, recipients, date, and up to 100,000 characters of plain text. It also gives attachment names, types, and sizes. It does not return the attachment files.
 
-他のアプリの一時共有リンクと同じ仕様です。Google ログインが使えない端末向けに、ログイン済みの利用者が1か月有効なリンクを発行できます。トークンはリンクの `#share=` フラグメントで運ばれ、バックエンドへは `share_token` フィールドで渡されます。
+## Search result cache
 
-- `issue_share_link`（要セッション）：トークンを生成し、その SHA-256 ハッシュと発行者のメールアドレス・有効期限（セッションと同じ30日）だけをスクリプトプロパティ（`SHARE_TOKEN_HASH` / `SHARE_EXPIRES_AT` / `SHARE_EMAIL` / `SHARE_SUB`）に保存して、トークン自体はこの応答で一度だけ返します。再発行すると前のリンクは使えなくなります
-- `validate_share`（ログイン前）：`share_token` のハッシュが保存値と一致し、期限内なら、発行者の identity で通常のセッションを発行します。その後のセッション検証で許可リストは改めて照合されます
+The four quick views (All Mail, Inbox, Unread, and Has Attachments) use a 10-minute CacheService cache for `search_threads`.
+
+- The first search gets current results and saves them. If you open the view again within 10 minutes, it returns the saved results. There is no background refresh.
+- The app runs a live search for other queries, after the cache expires, or when the request sets `fresh: true`. Fresh results update the cache.
+- The app uses the Gmail API batch endpoint to get thread summaries in one request. It falls back to fetchAll if that call fails. fetchAll uses a UrlFetch call for each request in the batch.
+- All apps on the account share the 20,000-call daily UrlFetch limit. The first cache refreshed every five minutes, up to 40 pages. On December 5, 2026, it used up the limit and caused other apps to fail, so the cache now fills only when requested.
+
+## Share links
+
+Share links work like the temporary links in other apps. A signed-in user can create a link that lasts one month for a device that cannot use Google Sign-In. The URL carries the token in its `#share=` fragment. The client sends it to the backend in the `share_token` field.
+
+- `issue_share_link` requires a session. It creates a token and returns it in plain text only once. The script properties keep the SHA-256 hash, the creator's identity and email, and the expiry time: `SHARE_TOKEN_HASH` / `SHARE_EXPIRES_AT` / `SHARE_EMAIL` / `SHARE_SUB`. The link lasts 30 days, like a session. Creating a new link turns off the old one.
+- `validate_share` works before sign-in. If the `share_token` hash matches and the link has not expired, the server creates a normal session using the creator's identity. The server checks the allowed list again when it validates that session.
