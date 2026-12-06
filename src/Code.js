@@ -1379,86 +1379,110 @@ function bridgeLive(body) {
   }
 }
 
-// ------------------------------------------------------- Withings login code
+// ------------------------------------------------------- Login code lookup
 
-// Narrow internal lookup for the home server's Withings scraper: it
-// can only ask for the newest login code from the one known Withings
-// login mail (fixed recipient, sender, and subject, checked again on
-// each message below). The caller supplies only a dedicated token and
-// the moment it triggered the login. The response carries the code
+// Narrow internal lookup for a caller on the home server that signs in
+// to some service with an emailed temporary code: after triggering a
+// login it can ask for the newest code mail. The caller supplies the
+// exact recipient, sender, and subject to match, plus the fixed phrase
+// the code follows in the mail body, so this endpoint knows nothing
+// about any particular service. The response carries only the code
 // and the mail's date, never the subject, sender, or body, and the
-// lookup is read-only (no read-marking or archiving). This is
-// deliberately not a general mail search for the home server.
-const WITHINGS_RECIPIENT = 'withings@ze.gs';
-const WITHINGS_SENDER = 'community@email-ws.withings.com';
-const WITHINGS_SUBJECT = 'Here is your temporary login code';
-const WITHINGS_CODE_WINDOW_MS = 15 * 60 * 1000;
-const WITHINGS_THREAD_SEARCH_LIMIT = 5;
-const WITHINGS_BODY_LIMIT = 20000;
-const WITHINGS_SEARCH_QUERY = 'to:' + WITHINGS_RECIPIENT +
-  ' from:' + WITHINGS_SENDER +
-  ' subject:"' + WITHINGS_SUBJECT + '" newer_than:1d';
+// lookup is read-only (no read-marking or archiving).
+const LOGIN_CODE_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_CODE_THREAD_SEARCH_LIMIT = 5;
+const LOGIN_CODE_BODY_LIMIT = 20000;
 
-function withingsTokenOk(body) {
-  const token = PropertiesService.getScriptProperties().getProperty('WITHINGS_CODE_TOKEN');
+function loginCodeTokenOk(body) {
+  const token = PropertiesService.getScriptProperties().getProperty('LOGIN_CODE_TOKEN');
   const provided = body.token;
   return typeof token === 'string' && typeof provided === 'string' &&
     token.length >= 32 && token.length <= 512 && provided.length >= 32 && provided.length <= 512 &&
-    equalSignature(sessionSignature('withings-code/v1', token), sessionSignature('withings-code/v1', provided));
+    equalSignature(sessionSignature('login-code/v1', token), sessionSignature('login-code/v1', provided));
 }
 
 // The caller states when it triggered the login, so a code mail older
 // than that can never be the answer. The window is short and the
 // timestamp must not be in the future; anything else is rejected
 // before Gmail is touched.
-function withingsSince(value, now) {
+function loginCodeSince(value, now) {
   if (typeof value !== 'string' ||
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
   const since = Date.parse(value);
-  return Number.isFinite(since) && since <= now && now - since <= WITHINGS_CODE_WINDOW_MS
+  return Number.isFinite(since) && since <= now && now - since <= LOGIN_CODE_WINDOW_MS
     ? since : null;
 }
 
+// Caller-supplied match criteria are validated strictly so they can
+// be placed in the Gmail search query without changing its shape:
+// addresses are plain addr-spec form, and the subject and code phrase
+// are single-line text without quotes.
+function loginCodeAddress(value) {
+  if (typeof value !== 'string' || value.length > 254) return null;
+  const address = value.trim().toLowerCase();
+  return /^[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']+$/.test(address) ? address : null;
+}
+
+function loginCodeText(value) {
+  if (typeof value !== 'string' || value.length > 200) return null;
+  const text = value.trim();
+  return text && !/["\r\n]/.test(text) ? text : null;
+}
+
+function loginCodeCriteria(body) {
+  const recipient = loginCodeAddress(body.recipient);
+  const sender = loginCodeAddress(body.sender);
+  const subject = loginCodeText(body.subject);
+  const codePhrase = loginCodeText(body.codePhrase);
+  return recipient && sender && subject && codePhrase
+    ? { recipient, sender, subject, codePhrase } : null;
+}
+
 // The whole address must match, not just a prefix of it, so an
-// address that merely starts with the fixed one does not pass.
-function withingsAddressOf(value) {
+// address that merely starts with the expected one does not pass.
+function loginCodeAddressOf(value) {
   const text = String(value ?? '').trim().toLowerCase();
   const angled = text.match(/<([^<>]+)>/);
   return angled ? angled[1].trim() : text;
 }
 
-function withingsSenderOk(from) {
-  return withingsAddressOf(from) === WITHINGS_SENDER;
+function loginCodeSenderOk(from, sender) {
+  return loginCodeAddressOf(from) === sender;
 }
 
-function withingsSubjectOk(subject) {
-  return String(subject ?? '').trim().toLowerCase() === WITHINGS_SUBJECT.toLowerCase();
+function loginCodeSubjectOk(subject, expected) {
+  return String(subject ?? '').trim().toLowerCase() === expected.toLowerCase();
 }
 
-function withingsRecipientOk(message) {
+function loginCodeRecipientOk(message, recipient) {
   return [message.getTo(), message.getCc()].join(',')
-    .split(',').some(part => withingsAddressOf(part) === WITHINGS_RECIPIENT);
+    .split(',').some(part => loginCodeAddressOf(part) === recipient);
 }
 
-// The known login mail puts the code on its own right after this
-// exact phrase. Nothing else in the mail is treated as a code, so a
-// year, a date, or another number elsewhere cannot be picked up. The
-// code's digit count is not confirmed, so accept 4-8 digits.
-function extractWithingsCode(body) {
-  const text = String(body ?? '').slice(0, WITHINGS_BODY_LIMIT)
+// The code sits on its own right after the caller-supplied fixed
+// phrase. Nothing else in the mail is treated as a code, so a year,
+// a date, or another number elsewhere cannot be picked up. The
+// code's digit count varies by service, so accept 4-8 digits.
+function extractLoginCode(body, codePhrase) {
+  const text = String(body ?? '').slice(0, LOGIN_CODE_BODY_LIMIT)
     .replace(/[０-９]/g, digit => String('０１２３４５６７８９'.indexOf(digit)));
-  const match = text.match(
-    /Or copy\/paste this temporary login code:(?:[ \t]+(\d{4,8})[ \t]*(?=\r?\n|$)|[ \t]*\r?\n(?:[ \t]*\r?\n){0,2}[ \t]*(\d{4,8})[ \t]*(?=\r?\n|$))/i);
+  const phrase = codePhrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = text.match(new RegExp(
+    phrase + '(?:[ \\t]+(\\d{4,8})[ \\t]*(?=\\r?\\n|$)|[ \\t]*\\r?\\n(?:[ \\t]*\\r?\\n){0,2}[ \\t]*(\\d{4,8})[ \\t]*(?=\\r?\\n|$))', 'i'));
   return match ? (match[1] || match[2]) : null;
 }
 
-function withingsLoginCode(body, now) {
-  if (!withingsTokenOk(body)) return { ok: false };
-  const since = withingsSince(body.since, now);
-  if (since === null) return { ok: false, error: 'invalid_request' };
+function loginCode(body, now) {
+  if (!loginCodeTokenOk(body)) return { ok: false };
+  const since = loginCodeSince(body.since, now);
+  const criteria = loginCodeCriteria(body);
+  if (since === null || !criteria) return { ok: false, error: 'invalid_request' };
+  const query = 'to:' + criteria.recipient +
+    ' from:' + criteria.sender +
+    ' subject:"' + criteria.subject + '" newer_than:1d';
   let threads;
   try {
-    threads = GmailApp.search(WITHINGS_SEARCH_QUERY, 0, WITHINGS_THREAD_SEARCH_LIMIT);
+    threads = GmailApp.search(query, 0, LOGIN_CODE_THREAD_SEARCH_LIMIT);
   } catch {
     return { ok: false, error: 'search_failed' };
   }
@@ -1476,9 +1500,10 @@ function withingsLoginCode(body, now) {
         const time = date ? date.getTime() : NaN;
         if (!Number.isFinite(time) || time < since) continue;
         if (best && time <= best.time) continue;
-        if (!withingsSenderOk(message.getFrom()) || !withingsRecipientOk(message) ||
-            !withingsSubjectOk(message.getSubject())) continue;
-        const code = extractWithingsCode(message.getPlainBody());
+        if (!loginCodeSenderOk(message.getFrom(), criteria.sender) ||
+            !loginCodeRecipientOk(message, criteria.recipient) ||
+            !loginCodeSubjectOk(message.getSubject(), criteria.subject)) continue;
+        const code = extractLoginCode(message.getPlainBody(), criteria.codePhrase);
         if (code) best = { code, time };
       } catch {
         // Skip a message that cannot be read instead of failing the lookup.
@@ -1541,8 +1566,8 @@ function doPost(event) {
     if (BRIDGE_ACTIONS.includes(body?.action)) return authOutput(bridgeLive(body));
     if (body?.action === 'ze_report') return authOutput(zeReport(body));
     if (text.length > MAX_AUTH_BODY_LENGTH) return authOutput({ ok: false });
-    if (body?.action === 'withings_login_code') {
-      return authOutput(withingsLoginCode(body, Date.now()));
+    if (body?.action === 'login_code') {
+      return authOutput(loginCode(body, Date.now()));
     }
     if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', 'send_status', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });

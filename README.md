@@ -5,7 +5,7 @@ This Google Apps Script project lets you use personal Gmail from a work phone th
 - Write email at freddiefujiwara.com/gmail/.
 - Read new mail as RSS in /reader.
 - Give ai-gas an internal API to send and receive Gmail messages for conversations with Muse.
-- Give the home server's Withings scraper a narrow internal API that returns only the newest Withings login code.
+- Give a home-server caller a narrow internal API that returns only the newest emailed login code matching criteria the caller supplies.
 
 The server checks the Google Sign-In ID token and matches the email address against the `ALLOWED_EMAILS` script property. It denies access to accounts outside the list.
 
@@ -96,10 +96,10 @@ Share links work like the temporary links in other apps. A signed-in user can cr
 - `issue_share_link` requires a session. It creates a token and returns it in plain text only once. The script properties keep the SHA-256 hash, the creator's identity and email, and the expiry time: `SHARE_TOKEN_HASH` / `SHARE_EXPIRES_AT` / `SHARE_EMAIL` / `SHARE_SUB`. The link lasts 30 days, like a session. Creating a new link turns off the old one.
 - `validate_share` works before sign-in. If the `share_token` hash matches and the link has not expired, the server creates a normal session using the creator's identity. The server checks the allowed list again when it validates that session.
 
-## Withings login code (internal)
+## Login code lookup (internal)
 
-The home server's Withings scraper can ask for the newest login code after it triggers a login, so it can sign in again when its session expires. This is not a general mail search: the recipient, sender, and subject are fixed to the known Withings login mail, and the code is read only from the known phrase in that mail.
+A caller on the home server that signs in to some service with an emailed temporary code can ask for the newest code after it triggers a login, so it can sign in again when its session expires. The caller supplies the exact recipient, sender, and subject to match, plus the fixed phrase the code follows in the mail body, so this endpoint knows nothing about any particular service. It is not a general mail search: every message is checked again against the supplied criteria, and only the code right after the supplied phrase is read.
 
-- POST `{"action":"withings_login_code","token":"…","since":"2026-12-06T21:00:00+09:00"}`. The `since` value is when the caller triggered the login; it must carry a timezone, must not be in the future, and must be within the last 15 minutes. Any recipient or query fields in the request are ignored.
-- Set a dedicated `WITHINGS_CODE_TOKEN` script property (32–512 characters) in each environment. Without it, or with a wrong token, the endpoint returns only `{"ok":false}`. Do not reuse the ai-gas bridge token here.
+- POST `{"action":"login_code","token":"…","since":"2026-12-06T21:00:00+09:00","recipient":"service@example.com","sender":"noreply@service.example","subject":"Here is your temporary login code","codePhrase":"Or copy/paste this temporary login code:"}`. The `since` value is when the caller triggered the login; it must carry a timezone, must not be in the future, and must be within the last 15 minutes. The recipient and sender must be plain addresses, and the subject and code phrase single-line text without quotes.
+- Set a dedicated `LOGIN_CODE_TOKEN` script property (32–512 characters) in each environment. Without it, or with a wrong token, the endpoint returns only `{"ok":false}`. Do not reuse the ai-gas bridge token here.
 - On success it returns only `{"ok":true,"code":"…","received_at":"…"}` for the newest matching mail at or after `since`. If there is none, it returns `{"ok":false,"error":"not_found"}`. It never returns the subject, sender, or body, and it does not mark mail as read or archive it.

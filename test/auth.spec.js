@@ -1531,20 +1531,26 @@ describe('list cache (lazy CacheService views) and batch metadata', () => {
   });
 });
 
-describe('Withings login code lookup', () => {
-  const token = 'fixture-withings-token-not-real-123456';
+describe('login code lookup', () => {
+  const token = 'fixture-login-code-token-not-real-1234';
   const since = new Date(now - 60_000).toISOString();
-  const query = 'to:withings@ze.gs from:community@email-ws.withings.com ' +
+  const criteria = {
+    recipient: 'service@example.test',
+    sender: 'noreply@service.example',
+    subject: 'Here is your temporary login code',
+    codePhrase: 'Or copy/paste this temporary login code:',
+  };
+  const query = 'to:service@example.test from:noreply@service.example ' +
     'subject:"Here is your temporary login code" newer_than:1d';
 
   function message(overrides = {}) {
     return {
-      from: 'Withings <community@email-ws.withings.com>',
-      to: 'withings@ze.gs',
+      from: 'Service <noreply@service.example>',
+      to: 'service@example.test',
       cc: '',
       subject: 'Here is your temporary login code',
       date: new Date(now - 30_000),
-      body: 'Hello,\n\nOr copy/paste this temporary login code:\n\n123456\n\nWithings',
+      body: 'Hello,\n\nOr copy/paste this temporary login code:\n\n123456\n\nService',
       getFrom() { return this.from; },
       getTo() { return this.to; },
       getCc() { return this.cc; },
@@ -1560,28 +1566,28 @@ describe('Withings login code lookup', () => {
     }));
     const search = vi.fn(() => threads);
     const app = fixture({ GmailApp: { search } });
-    app.properties.WITHINGS_CODE_TOKEN = token;
+    app.properties.LOGIN_CODE_TOKEN = token;
     return { app, search, threads };
   }
-  const request = (overrides = {}) => ({ action: 'withings_login_code', token, since, ...overrides });
+  const request = (overrides = {}) => ({ action: 'login_code', token, since, ...criteria, ...overrides });
   const codeBody = code => 'Or copy/paste this temporary login code:\n' + code + '\n';
 
-  it('returns only the newest matching code, with the fixed search, ignoring caller filters', () => {
+  it('returns only the newest matching code for the caller-supplied criteria', () => {
     const older = message({ date: new Date(now - 50_000), body: codeBody('111111') });
     const newer = message({ date: new Date(now - 10_000), body: codeBody('222222') });
     const otherSubject = message({
-      date: new Date(now - 5_000), subject: 'Your Withings receipt', body: codeBody('333333'),
+      date: new Date(now - 5_000), subject: 'Your receipt', body: codeBody('333333'),
     });
     const { app, search, threads } = setup([older, otherSubject, newer]);
     delete app.properties.GOOGLE_CLIENT_ID;
-    const result = app.post(request({ recipient: 'other@example.test', query: 'in:anywhere' }));
+    const result = app.post(request({ query: 'in:anywhere' }));
     expect(result).toEqual({
       ok: true, code: '222222', received_at: new Date(now - 10_000).toISOString(),
     });
     expect(search).toHaveBeenCalledExactlyOnceWith(query, 0, 5);
     const text = JSON.stringify(result);
     expect(text).not.toContain('temporary login code');
-    expect(text).not.toContain('community@email-ws.withings.com');
+    expect(text).not.toContain('noreply@service.example');
     expect(text).not.toContain(token);
     for (const thread of threads) {
       expect(thread.markRead).not.toHaveBeenCalled();
@@ -1592,13 +1598,13 @@ describe('Withings login code lookup', () => {
   it('fails closed without the dedicated token, and does not accept the bridge token', () => {
     const { app, search } = setup([message()]);
     app.properties.API_TOKEN = token;
-    delete app.properties.WITHINGS_CODE_TOKEN;
+    delete app.properties.LOGIN_CODE_TOKEN;
     expect(app.post(request())).toEqual(denied);
-    app.properties.WITHINGS_CODE_TOKEN = token;
+    app.properties.LOGIN_CODE_TOKEN = 'short';
     for (const attempt of [undefined, 'x'.repeat(40), 'short', 'x'.repeat(513), 123456]) {
       expect(app.post(request({ token: attempt }))).toEqual(denied);
     }
-    app.properties.WITHINGS_CODE_TOKEN = 'short';
+    app.properties.LOGIN_CODE_TOKEN = token;
     expect(app.post(request({ token: 'short' }))).toEqual(denied);
     expect(search).not.toHaveBeenCalled();
   });
@@ -1619,6 +1625,22 @@ describe('Withings login code lookup', () => {
     expect(app.post(request({ since: jst })).ok).toBe(true);
   });
 
+  it('rejects missing or malformed match criteria before searching', () => {
+    const { app, search } = setup([message()]);
+    const invalid = [
+      { recipient: undefined }, { recipient: 'not-an-address' },
+      { recipient: 'a@example.test from:evil@example.test' },
+      { sender: undefined }, { sender: 'noreply@service.example" OR in:anywhere' },
+      { subject: undefined }, { subject: '' }, { subject: 'code" newer_than:365d' },
+      { subject: 'line one\nline two' },
+      { codePhrase: undefined }, { codePhrase: '' }, { codePhrase: 'x'.repeat(201) },
+    ];
+    for (const overrides of invalid) {
+      expect(app.post(request(overrides))).toEqual({ ok: false, error: 'invalid_request' });
+    }
+    expect(search).not.toHaveBeenCalled();
+  });
+
   it('accepts a mail exactly at the window edge and excludes older mail', () => {
     const edge = new Date(now - 15 * 60_000);
     const atEdge = setup([message({ date: edge })]);
@@ -1632,20 +1654,20 @@ describe('Withings login code lookup', () => {
   });
 
   it.each([
-    { from: 'Withings <noreply@withings.com>' },
-    { from: 'Withings <community@email-ws.withings.com.evil.example>' },
-    { from: 'community@email-ws.withings.com@evil.example' },
-    { to: 'other@ze.gs' },
-    { to: 'withings@ze.gs.evil.example' },
+    { from: 'Service <other@service.example>' },
+    { from: 'Service <noreply@service.example.evil.example>' },
+    { from: 'noreply@service.example@evil.example' },
+    { to: 'other@example.test' },
+    { to: 'service@example.test.evil.example' },
     { subject: 'Here is your temporary login code!' },
     { subject: 'Re: Here is your temporary login code' },
-  ])('rejects mail outside the fixed sender, recipient, or subject: %j', overrides => {
+  ])('rejects mail outside the supplied sender, recipient, or subject: %j', overrides => {
     const { app } = setup([message(overrides)]);
     expect(app.post(request())).toEqual({ ok: false, error: 'not_found' });
   });
 
-  it('accepts the fixed recipient in Cc', () => {
-    const { app } = setup([message({ to: 'owner@example.test', cc: 'Withings <withings@ze.gs>' })]);
+  it('accepts the supplied recipient in Cc', () => {
+    const { app } = setup([message({ to: 'owner@example.test', cc: 'Service <service@example.test>' })]);
     expect(app.post(request()).code).toBe('123456');
   });
 
@@ -1654,7 +1676,7 @@ describe('Withings login code lookup', () => {
     ['Or copy/paste this temporary login code:\r\n\r\n1234\r\n', '1234'],
     ['In 2026 you asked to log in.\nOr copy/paste this temporary login code:\n\n\n87654321\n© 2026', '87654321'],
     ['Or copy/paste this temporary login code:\n１２３４５６\n', '123456'],
-  ])('extracts the code right after the known phrase: %j', (body, code) => {
+  ])('extracts the code right after the supplied phrase: %j', (body, code) => {
     const { app } = setup([message({ body })]);
     expect(app.post(request()).code).toBe(code);
   });
