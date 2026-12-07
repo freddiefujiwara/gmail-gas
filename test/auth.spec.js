@@ -312,11 +312,12 @@ describe('mail compose confirmation preview', () => {
     const { sessionToken } = app.login(idToken({}));
     for (const invalid of [
       { to: 'one@example.test,two@example.test' }, { to: 'name <example@example.test>' },
-      { subject: 'Header\r\nInjected' }, { message: ' ' }, { message: 'あ'.repeat(4001) },
+      { subject: 'Header\r\nInjected' }, { message: ' ' }, { message: 'あ'.repeat(20001) },
     ]) {
       expect(app.post({ action: 'prepare_compose', sessionToken, ...draft, ...invalid }))
         .toEqual({ ok: false, error: 'invalid_draft' });
     }
+    expect(app.post({ action: 'prepare_compose', sessionToken, ...draft, message: 'あ'.repeat(20000) }).ok).toBe(true);
   });
 
   it('only confirms the original draft and session before expiry without sending or returning draft data', () => {
@@ -550,6 +551,8 @@ describe('message detail and reply', () => {
       .toEqual({ ok: true, mode: 'preview', sent: false });
     expect(s.reply).not.toHaveBeenCalled();
     expect(s.post('prepare_reply', { messageId: original.id, message: ' ' })).toEqual({ ok: false, error: 'invalid_draft' });
+    expect(s.post('prepare_reply', { messageId: original.id, message: 'あ'.repeat(20000) }).ok).toBe(true);
+    expect(s.post('prepare_reply', { messageId: original.id, message: 'あ'.repeat(20001) })).toEqual({ ok: false, error: 'invalid_draft' });
     expect(s.post('prepare_reply', { messageId: 'missing1', message: replyText })).toEqual({ ok: false, error: 'not_found' });
   });
 

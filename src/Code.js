@@ -3,6 +3,10 @@ const GOOGLE_JWKS_CACHE_KEY = 'gmail-gas/google-jwks/v1';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_ID_TOKEN_LENGTH = 8192;
 const MAX_AUTH_BODY_LENGTH = 12000;
+const MAX_MESSAGE_LENGTH = 20000;
+// Compose/reply requests may carry a 20,000-character message; JSON
+// escaping can double some characters, so their body budget is larger.
+const MAX_COMPOSE_BODY_LENGTH = 45000;
 
 function normalizedEmail(value) {
   if (typeof value !== 'string') return null;
@@ -341,7 +345,7 @@ function composeDraft(body) {
   const message = body.message;
   if (!validAddress(to) ||
       !subject || subject.length > 160 || /[\x00-\x1f\x7f]/.test(body.subject) ||
-      !message.trim() || message.length > 4000 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(message)) return null;
+      !message.trim() || message.length > MAX_MESSAGE_LENGTH || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(message)) return null;
   const cc = addressList(body.cc);
   if (cc === null) return null;
   const sender = senderChoice(body.from);
@@ -627,7 +631,7 @@ function replySubjectOf(subject) {
 function replyDraft(body) {
   if (!validMessageId(body.messageId) || typeof body.message !== 'string') return null;
   const message = body.message;
-  if (!message.trim() || message.length > 4000 ||
+  if (!message.trim() || message.length > MAX_MESSAGE_LENGTH ||
       /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(message)) return null;
   const cc = addressList(body.cc);
   if (cc === null) return null;
@@ -1565,7 +1569,11 @@ function doPost(event) {
     if (BRIDGE_PREVIEW_ACTIONS.includes(body?.action)) return authOutput(bridgePreview(body));
     if (BRIDGE_ACTIONS.includes(body?.action)) return authOutput(bridgeLive(body));
     if (body?.action === 'ze_report') return authOutput(zeReport(body));
-    if (text.length > MAX_AUTH_BODY_LENGTH) return authOutput({ ok: false });
+    const composeAction = ['prepare_compose', 'confirm_compose', 'prepare_reply', 'confirm_reply']
+      .includes(body?.action);
+    if (text.length > (composeAction ? MAX_COMPOSE_BODY_LENGTH : MAX_AUTH_BODY_LENGTH)) {
+      return authOutput({ ok: false });
+    }
     if (body?.action === 'login_code') {
       return authOutput(loginCode(body, Date.now()));
     }
