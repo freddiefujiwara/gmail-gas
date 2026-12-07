@@ -6,6 +6,7 @@ This Google Apps Script project lets you use personal Gmail from a work phone th
 - Read new mail as RSS in /reader.
 - Give ai-gas an internal API to send and receive Gmail messages for conversations with Muse.
 - Give a home-server caller a narrow internal API that returns only the newest emailed login code matching criteria the caller supplies.
+- Receive iMessage/SMS messages that an iPhone Shortcuts automation matches, and mail them to the account owner.
 
 The server checks the Google Sign-In ID token and matches the email address against the `ALLOWED_EMAILS` script property. It denies access to accounts outside the list.
 
@@ -103,3 +104,12 @@ A caller on the home server that signs in to some service with an emailed tempor
 - POST `{"action":"login_code","token":"…","since":"2026-12-06T21:00:00+09:00","recipient":"service@example.com","sender":"noreply@service.example","subject":"Here is your temporary login code","codePhrase":"Or copy/paste this temporary login code:"}`. The `since` value is when the caller triggered the login; it must carry a timezone, must not be in the future, and must be within the last 15 minutes. The recipient and sender must be plain addresses, and the subject and code phrase single-line text without quotes.
 - Set a dedicated `LOGIN_CODE_TOKEN` script property (32–512 characters) in each environment. Without it, or with a wrong token, the endpoint returns only `{"ok":false}`. Do not reuse the ai-gas bridge token here.
 - On success it returns only `{"ok":true,"code":"…","received_at":"…"}` for the newest matching mail at or after `since`. If there is none, it returns `{"ok":false,"error":"not_found"}`. It never returns the subject, sender, or body, and it does not mark mail as read or archive it.
+
+## iMessage/SMS ingest (internal)
+
+An iPhone Shortcuts automation can forward received iMessage/SMS messages into Gmail, so they can be read together with mail. The automation decides which messages match; this endpoint only mails what it is given, to the account owner, with a fixed subject shape. The caller cannot choose the recipient or the subject.
+
+- POST `{"action":"imessage_ingest","token":"…","sender":"Service name","body":"message text","receivedAt":"2026-12-08T06:00:00+09:00"}`. `sender` (up to 200 characters) and `body` (up to 4,000 characters) are required. `receivedAt` is optional ISO 8601 with a timezone.
+- Set a dedicated `IMESSAGE_TOKEN` script property (32–512 characters) in each environment. Without it, or with a wrong token, the endpoint returns only `{"ok":false}`. Do not reuse the ai-gas bridge token here: the token sits in plain text inside the shortcut, so keep it separate and change the property to revoke it on its own.
+- On success it mails the owner with subject `[iMessage] <sender>: <first 40 characters of the body>` and returns `{"ok":true}`. The same sender and body arriving again within 10 minutes returns `{"ok":true,"duplicate":true}` and is not mailed again, so several automations may match the same message.
+- Shortcut side: make one shortcut that POSTs the JSON above to this script's `/exec` URL with "Get Contents of URL", taking `sender` and `body` from the automation input's Sender and Message. Then add a "Message" automation per keyword ("Message contains" a service name, for example), set it to run immediately, and point it at that shortcut. Only received messages that match an automation are forwarded; sent messages and attachments are not.
