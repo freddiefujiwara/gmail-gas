@@ -1719,3 +1719,106 @@ describe('login code lookup', () => {
     expect(search).not.toHaveBeenCalled();
   });
 });
+
+describe('iMessage/SMS ingest', () => {
+  const token = 'fixture-imessage-token-not-real-123456';
+  const receivedAt = new Date(now - 30_000).toISOString();
+
+  function setup(overrides = {}) {
+    const sendEmail = vi.fn();
+    const app = fixture({
+      GmailApp: { sendEmail },
+      Session: { getEffectiveUser: () => ({ getEmail: () => gmail }) },
+      LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: vi.fn() }) },
+      ...overrides,
+    });
+    app.properties.IMESSAGE_TOKEN = token;
+    return { app, sendEmail };
+  }
+  const request = (overrides = {}) => ({
+    action: 'imessage_ingest', token,
+    sender: 'Fixture Service', body: 'Your fixture code is 123456.', receivedAt,
+    ...overrides,
+  });
+
+  it('mails the message to the account owner with a fixed subject shape', () => {
+    const { app, sendEmail } = setup();
+    delete app.properties.GOOGLE_CLIENT_ID;
+    const result = app.post(request({ to: 'other@example.test', subject: 'caller subject' }));
+    expect(result).toEqual({ ok: true });
+    expect(sendEmail).toHaveBeenCalledExactlyOnceWith(
+      gmail,
+      '[iMessage] Fixture Service: Your fixture code is 123456.',
+      '差出人: Fixture Service\n受信時刻: ' + receivedAt + '\n\nYour fixture code is 123456.\n',
+    );
+  });
+
+  it('flattens newlines in the sender and body preview, and defaults the received time', () => {
+    const { app, sendEmail } = setup();
+    const body = 'line one\nline two ' + 'x'.repeat(60);
+    expect(app.post(request({ sender: 'Fixture\nService', body, receivedAt: undefined })))
+      .toEqual({ ok: true });
+    const [, subject, text] = sendEmail.mock.calls[0];
+    expect(subject).not.toContain('\n');
+    expect(subject.startsWith('[iMessage] Fixture Service: line one line two ')).toBe(true);
+    expect(text).toContain('受信時刻: ' + new Date(now).toISOString());
+    expect(text).toContain(body);
+  });
+
+  it('mails the same sender and body only once within the dedup window', () => {
+    const { app, sendEmail } = setup();
+    expect(app.post(request())).toEqual({ ok: true });
+    expect(app.post(request({ receivedAt: new Date(now).toISOString() })))
+      .toEqual({ ok: true, duplicate: true });
+    expect(app.post(request({ body: 'A different fixture message.' }))).toEqual({ ok: true });
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+  });
+
+  it('fails closed without the dedicated token, and does not accept the bridge token', () => {
+    const { app, sendEmail } = setup();
+    app.properties.API_TOKEN = token;
+    delete app.properties.IMESSAGE_TOKEN;
+    expect(app.post(request())).toEqual(denied);
+    app.properties.IMESSAGE_TOKEN = token;
+    for (const attempt of [undefined, 'x'.repeat(40), 'short', 'x'.repeat(513), 123456]) {
+      expect(app.post(request({ token: attempt }))).toEqual(denied);
+    }
+    app.properties.IMESSAGE_TOKEN = 'short';
+    expect(app.post(request({ token: 'short' }))).toEqual(denied);
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('rejects missing, oversized, or malformed fields before sending', () => {
+    const { app, sendEmail } = setup();
+    const invalid = [
+      { sender: undefined }, { sender: '' }, { sender: '  \n ' },
+      { sender: 'x'.repeat(201) }, { sender: 123 },
+      { body: undefined }, { body: '' }, { body: '   ' },
+      { body: 'x'.repeat(4001) }, { body: 'bad\x07body' }, { body: 123 },
+      { receivedAt: 'not-a-date' }, { receivedAt: '2026-12-08 06:00:00' },
+      { receivedAt: 123 },
+    ];
+    for (const overrides of invalid) {
+      expect(app.post(request(overrides))).toEqual({ ok: false, error: 'invalid_request' });
+    }
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('does not send when the account address is unavailable', () => {
+    const { app, sendEmail } = setup({
+      Session: { getEffectiveUser: () => ({ getEmail: () => '' }) },
+    });
+    expect(app.post(request())).toEqual(denied);
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('reports a send failure without details and lets a retry through', () => {
+    const { app, sendEmail } = setup();
+    sendEmail.mockImplementationOnce(() => { throw new Error('gmail detail must not leak'); });
+    const result = app.post(request());
+    expect(result).toEqual({ ok: false, error: 'send_failed' });
+    expect(JSON.stringify(result)).not.toContain('gmail detail');
+    expect(app.post(request())).toEqual({ ok: true });
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+  });
+});
