@@ -1542,6 +1542,28 @@ function imessageTokenOk(body) {
     equalSignature(sessionSignature('imessage/v1', token), sessionSignature('imessage/v1', provided));
 }
 
+// The recipient is fixed on this side, never caller-supplied. The
+// anonymous web app cannot rely on Session.getEffectiveUser() for
+// the owner's address (it comes back empty), so resolve it from
+// script properties: an explicit IMESSAGE_RECIPIENT wins, then the
+// account address when the runtime provides one, then the sole
+// ALLOWED_EMAILS entry. With several allowlisted addresses and no
+// explicit recipient there is no safe guess, so fail closed.
+function imessageRecipient() {
+  const properties = PropertiesService.getScriptProperties();
+  const configured = properties.getProperty('IMESSAGE_RECIPIENT');
+  if (typeof configured === 'string' && configured.trim() !== '') {
+    return normalizedEmail(configured);
+  }
+  const account = normalizedEmail(accountEmail());
+  if (account) return account;
+  const allowlist = properties.getProperty('ALLOWED_EMAILS');
+  if (typeof allowlist !== 'string') return null;
+  const addresses = [...new Set(allowlist.split(/[\s,;]+/)
+    .map(value => normalizedEmail(value)).filter(Boolean))];
+  return addresses.length === 1 ? addresses[0] : null;
+}
+
 // The sender is a display string from the phone, not an address. It is
 // flattened to one line so it can sit in the subject safely.
 function imessageSender(value) {
@@ -1581,16 +1603,16 @@ function imessageIngest(body, now) {
   const receivedAt = imessageReceivedAt(body.receivedAt, now);
   if (!sender || !message || receivedAt === null) return { ok: false, error: 'invalid_request' };
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(1500)) return { ok: false };
+  if (!lock.tryLock(1500)) return { ok: false, error: 'busy' };
   try {
+    const recipient = imessageRecipient();
+    if (!recipient) return { ok: false, error: 'recipient_unavailable' };
     // Several automations can match the same message; only the first
     // one mails it. The key is stored after a successful send, so a
     // failed send can still be retried.
     const cache = CacheService.getScriptCache();
     const dedupKey = imessageDedupKey(sender, message);
     if (cache.get(dedupKey) !== null) return { ok: true, duplicate: true };
-    const recipient = normalizedEmail(accountEmail());
-    if (!recipient) return { ok: false };
     const preview = message.replace(/\s+/g, ' ').trim().slice(0, 40);
     const subject = '[iMessage] ' + sender + ': ' + preview;
     const text = '差出人: ' + sender + '\n' +
