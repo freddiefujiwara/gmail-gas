@@ -1725,15 +1725,19 @@ describe('iMessage/SMS ingest', () => {
   const receivedAt = new Date(now - 30_000).toISOString();
 
   function setup(overrides = {}) {
-    const sendEmail = vi.fn();
+    const thread = { markRead: vi.fn(), moveToArchive: vi.fn() };
+    const label = { addToThread: vi.fn() };
+    const sendEmail = vi.fn(() => thread);
+    const getUserLabelByName = vi.fn(() => label);
+    const createLabel = vi.fn(() => label);
     const app = fixture({
-      GmailApp: { sendEmail },
+      GmailApp: { sendEmail, getUserLabelByName, createLabel },
       Session: { getEffectiveUser: () => ({ getEmail: () => gmail }) },
       LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: vi.fn() }) },
       ...overrides,
     });
     app.properties.IMESSAGE_TOKEN = token;
-    return { app, sendEmail };
+    return { app, sendEmail, thread, label, getUserLabelByName, createLabel };
   }
   const request = (overrides = {}) => ({
     action: 'imessage_ingest', token,
@@ -1745,7 +1749,7 @@ describe('iMessage/SMS ingest', () => {
     const { app, sendEmail } = setup();
     delete app.properties.GOOGLE_CLIENT_ID;
     const result = app.post(request({ to: 'other@example.test', subject: 'caller subject' }));
-    expect(result).toEqual({ ok: true });
+    expect(result).toEqual({ ok: true, organized: true });
     expect(sendEmail).toHaveBeenCalledExactlyOnceWith(
       gmail,
       '[iMessage] Fixture Service: Your fixture code is 123456.',
@@ -1757,7 +1761,7 @@ describe('iMessage/SMS ingest', () => {
     const { app, sendEmail } = setup();
     const body = 'line one\nline two ' + 'x'.repeat(60);
     expect(app.post(request({ sender: 'Fixture\nService', body, receivedAt: undefined })))
-      .toEqual({ ok: true });
+      .toEqual({ ok: true, organized: true });
     const [, subject, text] = sendEmail.mock.calls[0];
     expect(subject).not.toContain('\n');
     expect(subject.startsWith('[iMessage] Fixture Service: line one line two ')).toBe(true);
@@ -1767,10 +1771,10 @@ describe('iMessage/SMS ingest', () => {
 
   it('mails the same sender and body only once within the dedup window', () => {
     const { app, sendEmail } = setup();
-    expect(app.post(request())).toEqual({ ok: true });
+    expect(app.post(request())).toEqual({ ok: true, organized: true });
     expect(app.post(request({ receivedAt: new Date(now).toISOString() })))
       .toEqual({ ok: true, duplicate: true });
-    expect(app.post(request({ body: 'A different fixture message.' }))).toEqual({ ok: true });
+    expect(app.post(request({ body: 'A different fixture message.' }))).toEqual({ ok: true, organized: true });
     expect(sendEmail).toHaveBeenCalledTimes(2);
   });
 
@@ -1811,7 +1815,7 @@ describe('iMessage/SMS ingest', () => {
       Session: { getEffectiveUser: () => ({ getEmail: () => '' }) },
     });
     app.properties.ALLOWED_EMAILS = gmail;
-    expect(app.post(request())).toEqual({ ok: true });
+    expect(app.post(request())).toEqual({ ok: true, organized: true });
     expect(sendEmail).toHaveBeenCalledExactlyOnceWith(
       gmail, expect.any(String), expect.any(String));
   });
@@ -1821,7 +1825,7 @@ describe('iMessage/SMS ingest', () => {
       Session: { getEffectiveUser: () => ({ getEmail: () => '' }) },
     });
     app.properties.IMESSAGE_RECIPIENT = work;
-    expect(app.post(request())).toEqual({ ok: true });
+    expect(app.post(request())).toEqual({ ok: true, organized: true });
     expect(sendEmail.mock.calls[0][0]).toBe(work);
   });
 
@@ -1854,7 +1858,44 @@ describe('iMessage/SMS ingest', () => {
     const result = app.post(request());
     expect(result).toEqual({ ok: false, error: 'send_failed' });
     expect(JSON.stringify(result)).not.toContain('gmail detail');
-    expect(app.post(request())).toEqual({ ok: true });
+    expect(app.post(request())).toEqual({ ok: true, organized: true });
     expect(sendEmail).toHaveBeenCalledTimes(2);
+  });
+
+  it('labels, marks read, and archives the sent thread', () => {
+    const { app, thread, label, getUserLabelByName, createLabel } = setup();
+    expect(app.post(request())).toEqual({ ok: true, organized: true });
+    expect(getUserLabelByName).toHaveBeenCalledExactlyOnceWith('iMessage');
+    expect(createLabel).not.toHaveBeenCalled();
+    expect(label.addToThread).toHaveBeenCalledExactlyOnceWith(thread);
+    expect(thread.markRead).toHaveBeenCalledOnce();
+    expect(thread.moveToArchive).toHaveBeenCalledOnce();
+  });
+
+  it('creates the label when it does not exist yet', () => {
+    const { app, thread, label, getUserLabelByName, createLabel } = setup();
+    getUserLabelByName.mockReturnValue(null);
+    expect(app.post(request())).toEqual({ ok: true, organized: true });
+    expect(createLabel).toHaveBeenCalledExactlyOnceWith('iMessage');
+    expect(label.addToThread).toHaveBeenCalledExactlyOnceWith(thread);
+  });
+
+  it('still succeeds when organizing fails, and reports organized:false', () => {
+    const { app, thread, label } = setup();
+    label.addToThread.mockImplementation(() => { throw new Error('label detail'); });
+    const result = app.post(request());
+    expect(result).toEqual({ ok: true, organized: false });
+    expect(JSON.stringify(result)).not.toContain('label detail');
+    // The remaining steps still run, and the dedup key is stored, so
+    // a retry is a duplicate rather than a second mail.
+    expect(thread.markRead).toHaveBeenCalledOnce();
+    expect(thread.moveToArchive).toHaveBeenCalledOnce();
+    expect(app.post(request())).toEqual({ ok: true, duplicate: true });
+  });
+
+  it('still succeeds when the send returns no thread to organize', () => {
+    const { app, sendEmail } = setup();
+    sendEmail.mockReturnValue(undefined);
+    expect(app.post(request())).toEqual({ ok: true, organized: false });
   });
 });

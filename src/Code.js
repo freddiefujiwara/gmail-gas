@@ -1533,6 +1533,7 @@ function loginCode(body, now) {
 const IMESSAGE_SENDER_LIMIT = 200;
 const IMESSAGE_BODY_LIMIT = 4000;
 const IMESSAGE_DEDUP_TTL_SECONDS = 10 * 60;
+const IMESSAGE_LABEL = 'iMessage';
 
 function imessageTokenOk(body) {
   const token = PropertiesService.getScriptProperties().getProperty('IMESSAGE_TOKEN');
@@ -1596,6 +1597,34 @@ function imessageDedupKey(sender, body) {
     digest.map(byte => ('0' + (byte & 0xff).toString(16)).slice(-2)).join('');
 }
 
+// Keep the ingested mail out of the inbox: label it, mark it read,
+// and archive it. GmailApp.sendEmail returns the sent thread, so no
+// search is needed to find it again. Organizing is best-effort; the
+// ingest itself has already succeeded, so a failure here only shows
+// up as organized:false in the response.
+function imessageOrganize(thread) {
+  if (!thread) return false;
+  let organized = true;
+  try {
+    const label = GmailApp.getUserLabelByName(IMESSAGE_LABEL) ||
+      GmailApp.createLabel(IMESSAGE_LABEL);
+    label.addToThread(thread);
+  } catch {
+    organized = false;
+  }
+  try {
+    thread.markRead();
+  } catch {
+    organized = false;
+  }
+  try {
+    thread.moveToArchive();
+  } catch {
+    organized = false;
+  }
+  return organized;
+}
+
 function imessageIngest(body, now) {
   if (!imessageTokenOk(body)) return { ok: false };
   const sender = imessageSender(body.sender);
@@ -1617,13 +1646,14 @@ function imessageIngest(body, now) {
     const subject = '[iMessage] ' + sender + ': ' + preview;
     const text = '差出人: ' + sender + '\n' +
       '受信時刻: ' + new Date(receivedAt).toISOString() + '\n\n' + message + '\n';
+    let thread;
     try {
-      GmailApp.sendEmail(recipient, subject, text);
+      thread = GmailApp.sendEmail(recipient, subject, text);
     } catch {
       return { ok: false, error: 'send_failed' };
     }
     cache.put(dedupKey, '1', IMESSAGE_DEDUP_TTL_SECONDS);
-    return { ok: true };
+    return { ok: true, organized: imessageOrganize(thread) };
   } finally {
     lock.releaseLock();
   }
