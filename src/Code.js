@@ -1519,6 +1519,94 @@ function loginCode(body, now) {
     : { ok: false, error: 'not_found' };
 }
 
+
+// ------------------------------------------------- iMessage/SMS ingest
+
+// Narrow internal ingest for an iPhone Shortcuts automation: when a
+// received iMessage/SMS matches the automation's keyword, the shortcut
+// posts the sender and body here and this endpoint mails them to the
+// account owner. The recipient and subject are fixed on this side, so
+// the caller cannot turn the endpoint into a general mail sender. The
+// dedicated token lives in plain text inside the shortcut, so it is
+// separate from every other token and can be revoked on its own by
+// changing the script property.
+const IMESSAGE_SENDER_LIMIT = 200;
+const IMESSAGE_BODY_LIMIT = 4000;
+const IMESSAGE_DEDUP_TTL_SECONDS = 10 * 60;
+
+function imessageTokenOk(body) {
+  const token = PropertiesService.getScriptProperties().getProperty('IMESSAGE_TOKEN');
+  const provided = body.token;
+  return typeof token === 'string' && typeof provided === 'string' &&
+    token.length >= 32 && token.length <= 512 && provided.length >= 32 && provided.length <= 512 &&
+    equalSignature(sessionSignature('imessage/v1', token), sessionSignature('imessage/v1', provided));
+}
+
+// The sender is a display string from the phone, not an address. It is
+// flattened to one line so it can sit in the subject safely.
+function imessageSender(value) {
+  if (typeof value !== 'string' || value.length > IMESSAGE_SENDER_LIMIT) return null;
+  const sender = value.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return sender ? sender : null;
+}
+
+function imessageBody(value) {
+  if (typeof value !== 'string' || value.length > IMESSAGE_BODY_LIMIT ||
+      /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)) return null;
+  const body = value.trim();
+  return body ? body : null;
+}
+
+// Optional, because the shortcut may not format a date. When present
+// it must be ISO 8601 with a timezone; the mail shows it normalized.
+function imessageReceivedAt(value, now) {
+  if (value === undefined || value === null || value === '') return now;
+  if (typeof value !== 'string' || value.length > 64 ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  const receivedAt = Date.parse(value);
+  return Number.isFinite(receivedAt) ? receivedAt : null;
+}
+
+function imessageDedupKey(sender, body) {
+  const digest = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256, sender + '\n' + body, Utilities.Charset.UTF_8);
+  return 'gmail-gas/imessage/v1:' +
+    digest.map(byte => ('0' + (byte & 0xff).toString(16)).slice(-2)).join('');
+}
+
+function imessageIngest(body, now) {
+  if (!imessageTokenOk(body)) return { ok: false };
+  const sender = imessageSender(body.sender);
+  const message = imessageBody(body.body);
+  const receivedAt = imessageReceivedAt(body.receivedAt, now);
+  if (!sender || !message || receivedAt === null) return { ok: false, error: 'invalid_request' };
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1500)) return { ok: false };
+  try {
+    // Several automations can match the same message; only the first
+    // one mails it. The key is stored after a successful send, so a
+    // failed send can still be retried.
+    const cache = CacheService.getScriptCache();
+    const dedupKey = imessageDedupKey(sender, message);
+    if (cache.get(dedupKey) !== null) return { ok: true, duplicate: true };
+    const recipient = normalizedEmail(accountEmail());
+    if (!recipient) return { ok: false };
+    const preview = message.replace(/\s+/g, ' ').trim().slice(0, 40);
+    const subject = '[iMessage] ' + sender + ': ' + preview;
+    const text = '差出人: ' + sender + '\n' +
+      '受信時刻: ' + new Date(receivedAt).toISOString() + '\n\n' + message + '\n';
+    try {
+      GmailApp.sendEmail(recipient, subject, text);
+    } catch {
+      return { ok: false, error: 'send_failed' };
+    }
+    cache.put(dedupKey, '1', IMESSAGE_DEDUP_TTL_SECONDS);
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 // Share link sign-in, in the same shape as the other apps'
 // temporary share links: the token travels in the link's #share=
 // fragment and reaches this backend as the share_token field. A
@@ -1576,6 +1664,9 @@ function doPost(event) {
     }
     if (body?.action === 'login_code') {
       return authOutput(loginCode(body, Date.now()));
+    }
+    if (body?.action === 'imessage_ingest') {
+      return authOutput(imessageIngest(body, Date.now()));
     }
     if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', 'send_status', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });
