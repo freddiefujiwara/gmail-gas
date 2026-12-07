@@ -1804,11 +1804,47 @@ describe('iMessage/SMS ingest', () => {
     expect(sendEmail).not.toHaveBeenCalled();
   });
 
-  it('does not send when the account address is unavailable', () => {
+  it('mails the sole allowlisted address when the account address is unavailable', () => {
+    // Anonymous web app execution: Session.getEffectiveUser() has no
+    // email, so the recipient comes from script properties instead.
     const { app, sendEmail } = setup({
       Session: { getEffectiveUser: () => ({ getEmail: () => '' }) },
     });
-    expect(app.post(request())).toEqual(denied);
+    app.properties.ALLOWED_EMAILS = gmail;
+    expect(app.post(request())).toEqual({ ok: true });
+    expect(sendEmail).toHaveBeenCalledExactlyOnceWith(
+      gmail, expect.any(String), expect.any(String));
+  });
+
+  it('prefers an explicit IMESSAGE_RECIPIENT over the allowlist', () => {
+    const { app, sendEmail } = setup({
+      Session: { getEffectiveUser: () => ({ getEmail: () => '' }) },
+    });
+    app.properties.IMESSAGE_RECIPIENT = work;
+    expect(app.post(request())).toEqual({ ok: true });
+    expect(sendEmail.mock.calls[0][0]).toBe(work);
+  });
+
+  it('does not guess a recipient from several allowlisted addresses', () => {
+    const { app, sendEmail } = setup({
+      Session: { getEffectiveUser: () => ({ getEmail: () => '' }) },
+    });
+    expect(app.post(request())).toEqual({ ok: false, error: 'recipient_unavailable' });
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when IMESSAGE_RECIPIENT is set but invalid', () => {
+    const { app, sendEmail } = setup();
+    app.properties.IMESSAGE_RECIPIENT = 'not-an-address';
+    expect(app.post(request())).toEqual({ ok: false, error: 'recipient_unavailable' });
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('reports busy when the lock is held', () => {
+    const { app, sendEmail } = setup({
+      LockService: { getScriptLock: () => ({ tryLock: () => false, releaseLock: vi.fn() }) },
+    });
+    expect(app.post(request())).toEqual({ ok: false, error: 'busy' });
     expect(sendEmail).not.toHaveBeenCalled();
   });
 
