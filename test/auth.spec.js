@@ -1727,17 +1727,23 @@ describe('iMessage/SMS ingest', () => {
   function setup(overrides = {}) {
     const thread = { markRead: vi.fn(), moveToArchive: vi.fn() };
     const label = { addToThread: vi.fn() };
-    const sendEmail = vi.fn(() => thread);
+    // Real API shapes: GmailApp.sendEmail returns the GmailApp
+    // service for chaining, not the sent thread. The ingest sends
+    // through a draft, whose send() returns the GmailMessage.
+    const sendEmail = vi.fn(() => ({}));
+    const sent = { getThread: vi.fn(() => thread) };
+    const draft = { send: vi.fn(() => sent), deleteDraft: vi.fn() };
+    const createDraft = vi.fn(() => draft);
     const getUserLabelByName = vi.fn(() => label);
     const createLabel = vi.fn(() => label);
     const app = fixture({
-      GmailApp: { sendEmail, getUserLabelByName, createLabel },
+      GmailApp: { sendEmail, createDraft, getUserLabelByName, createLabel },
       Session: { getEffectiveUser: () => ({ getEmail: () => gmail }) },
       LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: vi.fn() }) },
       ...overrides,
     });
     app.properties.IMESSAGE_TOKEN = token;
-    return { app, sendEmail, thread, label, getUserLabelByName, createLabel };
+    return { app, sendEmail, createDraft, draft, sent, thread, label, getUserLabelByName, createLabel };
   }
   const request = (overrides = {}) => ({
     action: 'imessage_ingest', token,
@@ -1746,11 +1752,11 @@ describe('iMessage/SMS ingest', () => {
   });
 
   it('mails the message to the account owner with a fixed subject shape', () => {
-    const { app, sendEmail } = setup();
+    const { app, createDraft } = setup();
     delete app.properties.GOOGLE_CLIENT_ID;
     const result = app.post(request({ to: 'other@example.test', subject: 'caller subject' }));
     expect(result).toEqual({ ok: true, organized: true });
-    expect(sendEmail).toHaveBeenCalledExactlyOnceWith(
+    expect(createDraft).toHaveBeenCalledExactlyOnceWith(
       gmail,
       '[iMessage] Fixture Service: Your fixture code is 123456.',
       '差出人: Fixture Service\n受信時刻: ' + receivedAt + '\n\nYour fixture code is 123456.\n',
@@ -1758,11 +1764,11 @@ describe('iMessage/SMS ingest', () => {
   });
 
   it('flattens newlines in the sender and body preview, and defaults the received time', () => {
-    const { app, sendEmail } = setup();
+    const { app, createDraft } = setup();
     const body = 'line one\nline two ' + 'x'.repeat(60);
     expect(app.post(request({ sender: 'Fixture\nService', body, receivedAt: undefined })))
       .toEqual({ ok: true, organized: true });
-    const [, subject, text] = sendEmail.mock.calls[0];
+    const [, subject, text] = createDraft.mock.calls[0];
     expect(subject).not.toContain('\n');
     expect(subject.startsWith('[iMessage] Fixture Service: line one line two ')).toBe(true);
     expect(text).toContain('受信時刻: ' + new Date(now).toISOString());
@@ -1770,16 +1776,16 @@ describe('iMessage/SMS ingest', () => {
   });
 
   it('mails the same sender and body only once within the dedup window', () => {
-    const { app, sendEmail } = setup();
+    const { app, createDraft } = setup();
     expect(app.post(request())).toEqual({ ok: true, organized: true });
     expect(app.post(request({ receivedAt: new Date(now).toISOString() })))
       .toEqual({ ok: true, duplicate: true });
     expect(app.post(request({ body: 'A different fixture message.' }))).toEqual({ ok: true, organized: true });
-    expect(sendEmail).toHaveBeenCalledTimes(2);
+    expect(createDraft).toHaveBeenCalledTimes(2);
   });
 
   it('fails closed without the dedicated token, and does not accept the bridge token', () => {
-    const { app, sendEmail } = setup();
+    const { app, createDraft } = setup();
     app.properties.API_TOKEN = token;
     delete app.properties.IMESSAGE_TOKEN;
     expect(app.post(request())).toEqual(denied);
@@ -1789,11 +1795,11 @@ describe('iMessage/SMS ingest', () => {
     }
     app.properties.IMESSAGE_TOKEN = 'short';
     expect(app.post(request({ token: 'short' }))).toEqual(denied);
-    expect(sendEmail).not.toHaveBeenCalled();
+    expect(createDraft).not.toHaveBeenCalled();
   });
 
   it('rejects missing, oversized, or malformed fields before sending', () => {
-    const { app, sendEmail } = setup();
+    const { app, createDraft } = setup();
     const invalid = [
       { sender: undefined }, { sender: '' }, { sender: '  \n ' },
       { sender: 'x'.repeat(201) }, { sender: 123 },
@@ -1805,66 +1811,69 @@ describe('iMessage/SMS ingest', () => {
     for (const overrides of invalid) {
       expect(app.post(request(overrides))).toEqual({ ok: false, error: 'invalid_request' });
     }
-    expect(sendEmail).not.toHaveBeenCalled();
+    expect(createDraft).not.toHaveBeenCalled();
   });
 
   it('mails the sole allowlisted address when the account address is unavailable', () => {
     // Anonymous web app execution: Session.getEffectiveUser() has no
     // email, so the recipient comes from script properties instead.
-    const { app, sendEmail } = setup({
+    const { app, createDraft } = setup({
       Session: { getEffectiveUser: () => ({ getEmail: () => '' }) },
     });
     app.properties.ALLOWED_EMAILS = gmail;
     expect(app.post(request())).toEqual({ ok: true, organized: true });
-    expect(sendEmail).toHaveBeenCalledExactlyOnceWith(
+    expect(createDraft).toHaveBeenCalledExactlyOnceWith(
       gmail, expect.any(String), expect.any(String));
   });
 
   it('prefers an explicit IMESSAGE_RECIPIENT over the allowlist', () => {
-    const { app, sendEmail } = setup({
+    const { app, createDraft } = setup({
       Session: { getEffectiveUser: () => ({ getEmail: () => '' }) },
     });
     app.properties.IMESSAGE_RECIPIENT = work;
     expect(app.post(request())).toEqual({ ok: true, organized: true });
-    expect(sendEmail.mock.calls[0][0]).toBe(work);
+    expect(createDraft.mock.calls[0][0]).toBe(work);
   });
 
   it('does not guess a recipient from several allowlisted addresses', () => {
-    const { app, sendEmail } = setup({
+    const { app, createDraft } = setup({
       Session: { getEffectiveUser: () => ({ getEmail: () => '' }) },
     });
     expect(app.post(request())).toEqual({ ok: false, error: 'recipient_unavailable' });
-    expect(sendEmail).not.toHaveBeenCalled();
+    expect(createDraft).not.toHaveBeenCalled();
   });
 
   it('fails closed when IMESSAGE_RECIPIENT is set but invalid', () => {
-    const { app, sendEmail } = setup();
+    const { app, createDraft } = setup();
     app.properties.IMESSAGE_RECIPIENT = 'not-an-address';
     expect(app.post(request())).toEqual({ ok: false, error: 'recipient_unavailable' });
-    expect(sendEmail).not.toHaveBeenCalled();
+    expect(createDraft).not.toHaveBeenCalled();
   });
 
   it('reports busy when the lock is held', () => {
-    const { app, sendEmail } = setup({
+    const { app, createDraft } = setup({
       LockService: { getScriptLock: () => ({ tryLock: () => false, releaseLock: vi.fn() }) },
     });
     expect(app.post(request())).toEqual({ ok: false, error: 'busy' });
-    expect(sendEmail).not.toHaveBeenCalled();
+    expect(createDraft).not.toHaveBeenCalled();
   });
 
   it('reports a send failure without details and lets a retry through', () => {
-    const { app, sendEmail } = setup();
-    sendEmail.mockImplementationOnce(() => { throw new Error('gmail detail must not leak'); });
+    const { app, createDraft, draft } = setup();
+    draft.send.mockImplementationOnce(() => { throw new Error('gmail detail must not leak'); });
     const result = app.post(request());
     expect(result).toEqual({ ok: false, error: 'send_failed' });
     expect(JSON.stringify(result)).not.toContain('gmail detail');
+    expect(draft.deleteDraft).toHaveBeenCalledOnce();
     expect(app.post(request())).toEqual({ ok: true, organized: true });
-    expect(sendEmail).toHaveBeenCalledTimes(2);
+    expect(createDraft).toHaveBeenCalledTimes(2);
   });
 
   it('labels, marks read, and archives the sent thread', () => {
-    const { app, thread, label, getUserLabelByName, createLabel } = setup();
+    const { app, sendEmail, sent, thread, label, getUserLabelByName, createLabel } = setup();
     expect(app.post(request())).toEqual({ ok: true, organized: true });
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(sent.getThread).toHaveBeenCalledOnce();
     expect(getUserLabelByName).toHaveBeenCalledExactlyOnceWith('iMessage');
     expect(createLabel).not.toHaveBeenCalled();
     expect(label.addToThread).toHaveBeenCalledExactlyOnceWith(thread);
@@ -1893,9 +1902,9 @@ describe('iMessage/SMS ingest', () => {
     expect(app.post(request())).toEqual({ ok: true, duplicate: true });
   });
 
-  it('still succeeds when the send returns no thread to organize', () => {
-    const { app, sendEmail } = setup();
-    sendEmail.mockReturnValue(undefined);
+  it('still succeeds when the sent message has no thread to organize', () => {
+    const { app, sent } = setup();
+    sent.getThread.mockReturnValue(null);
     expect(app.post(request())).toEqual({ ok: true, organized: false });
   });
 });

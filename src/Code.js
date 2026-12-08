@@ -1598,10 +1598,12 @@ function imessageDedupKey(sender, body) {
 }
 
 // Keep the ingested mail out of the inbox: label it, mark it read,
-// and archive it. GmailApp.sendEmail returns the sent thread, so no
-// search is needed to find it again. Organizing is best-effort; the
-// ingest itself has already succeeded, so a failure here only shows
-// up as organized:false in the response.
+// and archive it. The thread comes from the sent message object:
+// GmailApp.sendEmail returns the GmailApp service for chaining, not
+// the sent thread, so the ingest sends through a draft instead
+// (GmailDraft.send returns the GmailMessage). Organizing is
+// best-effort; the ingest itself has already succeeded, so a
+// failure here only shows up as organized:false in the response.
 function imessageOrganize(thread) {
   if (!thread) return false;
   let organized = true;
@@ -1646,13 +1648,19 @@ function imessageIngest(body, now) {
     const subject = '[iMessage] ' + sender + ': ' + preview;
     const text = '差出人: ' + sender + '\n' +
       '受信時刻: ' + new Date(receivedAt).toISOString() + '\n\n' + message + '\n';
-    let thread;
+    let draft;
+    let sent;
     try {
-      thread = GmailApp.sendEmail(recipient, subject, text);
+      draft = GmailApp.createDraft(recipient, subject, text);
+      sent = draft.send();
     } catch {
+      // Do not leave the unsent draft behind; a retry mails afresh.
+      try { if (draft) draft.deleteDraft(); } catch { /* already gone */ }
       return { ok: false, error: 'send_failed' };
     }
     cache.put(dedupKey, '1', IMESSAGE_DEDUP_TTL_SECONDS);
+    let thread = null;
+    try { thread = sent.getThread(); } catch { thread = null; }
     return { ok: true, organized: imessageOrganize(thread) };
   } finally {
     lock.releaseLock();
