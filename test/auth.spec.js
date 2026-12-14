@@ -496,6 +496,7 @@ describe('message detail and reply', () => {
       getDate: () => original.date,
       getPlainBody: () => original.body,
       isUnread: () => true,
+      markRead: vi.fn(),
       reply,
     };
     const getMessageById = vi.fn(id => {
@@ -523,7 +524,7 @@ describe('message detail and reply', () => {
     return { app, post, live, rows, reply, getMessageById, message };
   }
 
-  it('returns the full detail for a signed-in owner and rejects bad ids', () => {
+  it('returns the full detail for a signed-in owner, marks it read, and rejects bad ids', () => {
     const s = setup();
     expect(s.post('message_detail', { messageId: original.id })).toEqual({
       ok: true,
@@ -538,9 +539,10 @@ describe('message detail and reply', () => {
         date: original.date.toISOString(),
         body: original.body,
         truncated: false,
-        isUnread: true,
+        isUnread: false,
       },
     });
+    expect(s.message.markRead).toHaveBeenCalledTimes(1);
     expect(s.post('message_detail', { messageId: 'missing1' })).toEqual({ ok: false, error: 'not_found' });
     expect(s.post('message_detail', { messageId: 'bad id!' })).toEqual({ ok: false, error: 'invalid_message' });
     expect(s.post('message_detail', {})).toEqual({ ok: false, error: 'invalid_message' });
@@ -766,7 +768,7 @@ describe('ai-gas bridge live', () => {
   });
 });
 
-describe('mail search and thread detail (read-only)', () => {
+describe('mail search and thread detail', () => {
   const fakeAttachment = (name, size = 100) => ({
     getName: () => name, getContentType: () => 'application/pdf', getSize: () => size,
   });
@@ -788,6 +790,7 @@ describe('mail search and thread detail (read-only)', () => {
     getFirstMessageSubject: () => subject,
     getMessages: () => messages,
     getLastMessageDate: () => messages[messages.length - 1].getDate(),
+    markRead: vi.fn(),
   });
 
   function searchApp(threads, searchImpl) {
@@ -1150,7 +1153,7 @@ describe('mail search and thread detail (read-only)', () => {
       .toEqual({ ok: false, error: 'search_failed' });
   });
 
-  it('returns a whole thread with attachment metadata and validates the id', () => {
+  it('returns a whole thread with attachment metadata, marks it read, and validates the id', () => {
     const first = fakeMessage('m1', '2026-11-28T10:00:00Z', '一行目', { attachments: [fakeAttachment('a.pdf', 42)], cc: 'cc@example.test', replyTo: 'reply@example.test' });
     const second = fakeMessage('m2', '2026-11-28T11:00:00Z', '二行目', { unread: true });
     const thread = fakeThread('thread9', '件名 m1', first, second);
@@ -1170,7 +1173,8 @@ describe('mail search and thread detail (read-only)', () => {
       cc: 'cc@example.test', replyTo: 'reply@example.test',
       attachments: [{ name: 'a.pdf', contentType: 'application/pdf', size: 42 }],
     });
-    expect(result.thread.messages[1]).toMatchObject({ id: 'm2', isUnread: true, attachments: [] });
+    expect(result.thread.messages[1]).toMatchObject({ id: 'm2', isUnread: false, attachments: [] });
+    expect(thread.markRead).toHaveBeenCalledTimes(1);
     expect(app.post({ action: 'thread_detail', sessionToken, threadId: 'missing1' }))
       .toEqual({ ok: false, error: 'not_found' });
     expect(app.post({ action: 'thread_detail', sessionToken, threadId: 'bad id!' }))
