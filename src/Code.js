@@ -608,12 +608,25 @@ function detailHeader(message, getter) {
   }
 }
 
-// Read-only detail for the /gmail/ detail screen. Reading never marks
-// the message read or changes any mailbox state.
+// Opening a mail in /gmail/ marks it read (owner decision
+// 2026-12-14). A failure to mark must not take down the detail
+// response; the returned isUnread then stays as Gmail reports it.
+function markReadQuietly(target) {
+  try {
+    target.markRead();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Detail for the /gmail/ detail screen. Opening it marks the
+// message read; no other mailbox state changes.
 function messageDetail(body) {
   if (!validMessageId(body.messageId)) return { ok: false, error: 'invalid_message' };
   const message = loadMessage(body.messageId);
   if (!message) return { ok: false, error: 'not_found' };
+  const markedRead = markReadQuietly(message);
   const plain = message.getPlainBody() || '';
   const truncated = plain.length > DETAIL_BODY_LIMIT;
   return {
@@ -629,7 +642,7 @@ function messageDetail(body) {
       date: message.getDate().toISOString(),
       body: truncated ? plain.slice(0, DETAIL_BODY_LIMIT) : plain,
       truncated,
-      isUnread: message.isUnread(),
+      isUnread: markedRead ? false : message.isUnread(),
     },
   };
 }
@@ -767,14 +780,14 @@ function runReply(body, session, settings, now) {
   return dispatchReply(draft, target, mac, settings, config, Number(confirmation[1]));
 }
 
-// ------------------------------------------------------------- search & thread (read-only)
+// ------------------------------------------------------------- search & thread
 
 // The search scope defaults to all mail (the owner decided this on
 // 2026-12-04): a typed query is passed to Gmail exactly as written,
 // with no implicit inbox restriction, and an empty query searches
 // anywhere except spam and trash, mirroring Gmail's "All Mail".
-// Reading never marks messages read or changes any mailbox state,
-// the same rule as message_detail and the RSS feed.
+// Searching never marks messages read; only opening a thread or a
+// message detail does (see threadDetail / messageDetail).
 function searchRequest(body) {
   if (body.query !== undefined && typeof body.query !== 'string') return null;
   const query = typeof body.query === 'string' ? body.query.trim() : '';
@@ -1147,6 +1160,7 @@ function threadDetail(body) {
     thread = null;
   }
   if (!thread) return { ok: false, error: 'not_found' };
+  const markedRead = markReadQuietly(thread);
   const messages = [];
   for (const message of thread.getMessages()) {
     const plain = message.getPlainBody() || '';
@@ -1172,7 +1186,7 @@ function threadDetail(body) {
       date: message.getDate().toISOString(),
       body: truncated ? plain.slice(0, DETAIL_BODY_LIMIT) : plain,
       truncated,
-      isUnread: message.isUnread(),
+      isUnread: markedRead ? false : message.isUnread(),
       attachments,
     });
   }
