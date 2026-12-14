@@ -454,6 +454,8 @@ describe('message detail and reply', () => {
     subject: '架空の用件',
     from: 'Sender Fixture <sender@example.test>',
     to: 'owner@example.test',
+    cc: 'cc@example.test',
+    replyTo: 'reply@example.test',
     date: new Date('2026-11-28T03:00:00.000Z'),
     body: '架空の本文です。\n二行目もあります。',
   };
@@ -489,6 +491,8 @@ describe('message detail and reply', () => {
       getSubject: () => original.subject,
       getFrom: () => original.from,
       getTo: () => original.to,
+      getCc: () => original.cc,
+      getReplyTo: () => original.replyTo,
       getDate: () => original.date,
       getPlainBody: () => original.body,
       isUnread: () => true,
@@ -529,6 +533,8 @@ describe('message detail and reply', () => {
         subject: original.subject,
         from: original.from,
         to: original.to,
+        cc: original.cc,
+        replyTo: original.replyTo,
         date: original.date.toISOString(),
         body: original.body,
         truncated: false,
@@ -769,6 +775,8 @@ describe('mail search and thread detail (read-only)', () => {
     getSubject: () => '件名 ' + id,
     getFrom: () => 'Sender <s@example.test>',
     getTo: () => 'owner@example.test',
+    getCc: () => extra.cc || '',
+    getReplyTo: () => extra.replyTo || '',
     getDate: () => new Date(date),
     getPlainBody: () => body,
     isUnread: () => extra.unread === true,
@@ -1143,7 +1151,7 @@ describe('mail search and thread detail (read-only)', () => {
   });
 
   it('returns a whole thread with attachment metadata and validates the id', () => {
-    const first = fakeMessage('m1', '2026-11-28T10:00:00Z', '一行目', { attachments: [fakeAttachment('a.pdf', 42)] });
+    const first = fakeMessage('m1', '2026-11-28T10:00:00Z', '一行目', { attachments: [fakeAttachment('a.pdf', 42)], cc: 'cc@example.test', replyTo: 'reply@example.test' });
     const second = fakeMessage('m2', '2026-11-28T11:00:00Z', '二行目', { unread: true });
     const thread = fakeThread('thread9', '件名 m1', first, second);
     const getThreadById = vi.fn(id => {
@@ -1158,6 +1166,8 @@ describe('mail search and thread detail (read-only)', () => {
     expect(result.thread.messages).toHaveLength(2);
     expect(result.thread.messages[0]).toMatchObject({
       id: 'm1', isUnread: false, truncated: false,
+      from: 'Sender <s@example.test>', to: 'owner@example.test',
+      cc: 'cc@example.test', replyTo: 'reply@example.test',
       attachments: [{ name: 'a.pdf', contentType: 'application/pdf', size: 42 }],
     });
     expect(result.thread.messages[1]).toMatchObject({ id: 'm2', isUnread: true, attachments: [] });
