@@ -598,6 +598,16 @@ function loadMessage(messageId) {
   }
 }
 
+// CC / Reply-To are detail-only headers; a failure reading them must
+// not take down the whole detail response.
+function detailHeader(message, getter) {
+  try {
+    return message[getter]() || '';
+  } catch {
+    return '';
+  }
+}
+
 // Read-only detail for the /gmail/ detail screen. Reading never marks
 // the message read or changes any mailbox state.
 function messageDetail(body) {
@@ -614,6 +624,8 @@ function messageDetail(body) {
       subject: message.getSubject() || '',
       from: message.getFrom() || '',
       to: message.getTo() || '',
+      cc: detailHeader(message, 'getCc'),
+      replyTo: detailHeader(message, 'getReplyTo'),
       date: message.getDate().toISOString(),
       body: truncated ? plain.slice(0, DETAIL_BODY_LIMIT) : plain,
       truncated,
@@ -1155,6 +1167,8 @@ function threadDetail(body) {
       subject: message.getSubject() || '',
       from: message.getFrom() || '',
       to: message.getTo() || '',
+      cc: detailHeader(message, 'getCc'),
+      replyTo: detailHeader(message, 'getReplyTo'),
       date: message.getDate().toISOString(),
       body: truncated ? plain.slice(0, DETAIL_BODY_LIMIT) : plain,
       truncated,
