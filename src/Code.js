@@ -577,6 +577,10 @@ function runCompose(body, session, settings, now) {
 const DETAIL_BODY_LIMIT = 100000;
 const DETAIL_ACTIONS = ['message_detail', 'prepare_reply', 'confirm_reply'];
 const READ_ACTIONS = ['search_threads', 'thread_detail'];
+// Read-only peeks for the WebMCP tools: same session check and same
+// payload as thread_detail / message_detail, but they never mark
+// mail read. Opening mail on screen keeps marking it read.
+const PEEK_ACTIONS = ['peek_thread', 'peek_message'];
 const SHARE_ACTIONS = ['validate_share', 'issue_share_link'];
 // Cap concurrent thread reads so a full list page has less work to finish.
 const SEARCH_PAGE_SIZE = 10;
@@ -621,12 +625,13 @@ function markReadQuietly(target) {
 }
 
 // Detail for the /gmail/ detail screen. Opening it marks the
-// message read; no other mailbox state changes.
-function messageDetail(body) {
+// message read; no other mailbox state changes. With peek, nothing
+// is marked read (the WebMCP read-only tools).
+function messageDetail(body, peek = false) {
   if (!validMessageId(body.messageId)) return { ok: false, error: 'invalid_message' };
   const message = loadMessage(body.messageId);
   if (!message) return { ok: false, error: 'not_found' };
-  const markedRead = markReadQuietly(message);
+  const markedRead = peek ? false : markReadQuietly(message);
   const plain = message.getPlainBody() || '';
   const truncated = plain.length > DETAIL_BODY_LIMIT;
   return {
@@ -1151,7 +1156,7 @@ function searchThreadsViaApp(request) {
   };
 }
 
-function threadDetail(body) {
+function threadDetail(body, peek = false) {
   if (!validMessageId(body.threadId)) return { ok: false, error: 'invalid_thread' };
   let thread = null;
   try {
@@ -1160,7 +1165,7 @@ function threadDetail(body) {
     thread = null;
   }
   if (!thread) return { ok: false, error: 'not_found' };
-  const markedRead = markReadQuietly(thread);
+  const markedRead = peek ? false : markReadQuietly(thread);
   const messages = [];
   for (const message of thread.getMessages()) {
     const plain = message.getPlainBody() || '';
@@ -1202,6 +1207,10 @@ function threadDetail(body) {
 
 function runRead(body) {
   return body.action === 'search_threads' ? searchThreads(body) : threadDetail(body);
+}
+
+function runPeek(body) {
+  return body.action === 'peek_thread' ? threadDetail(body, true) : messageDetail(body, true);
 }
 
 const BRIDGE_PREVIEW_ACTIONS = ['bridge_preview_send', 'bridge_preview_replies'];
@@ -1756,7 +1765,7 @@ function doPost(event) {
     if (body?.action === 'imessage_ingest') {
       return authOutput(imessageIngest(body, Date.now()));
     }
-    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', 'send_status', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
+    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', 'send_status', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...PEEK_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });
     }
     const settings = authSettings();
@@ -1780,7 +1789,9 @@ function doPost(event) {
       if (session && body.action === 'send_status') {
         return authOutput(sendStatus(body));
       }
-      if (session) return authOutput(READ_ACTIONS.includes(body.action)
+      if (session) return authOutput(PEEK_ACTIONS.includes(body.action)
+        ? runPeek(body)
+        : READ_ACTIONS.includes(body.action)
         ? runRead(body)
         : DETAIL_ACTIONS.includes(body.action)
           ? runReply(body, session, settings, now)

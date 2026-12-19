@@ -548,6 +548,16 @@ describe('message detail and reply', () => {
     expect(s.post('message_detail', {})).toEqual({ ok: false, error: 'invalid_message' });
   });
 
+  it('peek_message returns the detail without marking it read, and still needs a session', () => {
+    const s = setup();
+    const result = s.post('peek_message', { messageId: original.id });
+    expect(result.ok).toBe(true);
+    expect(result.message).toMatchObject({ id: original.id, body: original.body, isUnread: true });
+    expect(s.message.markRead).not.toHaveBeenCalled();
+    expect(s.app.post({ action: 'peek_message', messageId: original.id })).toEqual(denied);
+    expect(s.post('peek_message', { messageId: 'bad id!' })).toEqual({ ok: false, error: 'invalid_message' });
+  });
+
   it('prepares a reply with the server-derived recipient and subject, without sending in preview', () => {
     const s = setup();
     s.app.properties.COMPOSE_MODE = 'preview';
@@ -1181,6 +1191,15 @@ describe('mail search and thread detail', () => {
       .toEqual({ ok: false, error: 'invalid_thread' });
     expect(app.post({ action: 'thread_detail', sessionToken }))
       .toEqual({ ok: false, error: 'invalid_thread' });
+
+    // peek_thread: same payload, no mark-read, session still required.
+    thread.markRead.mockClear();
+    const peeked = app.post({ action: 'peek_thread', sessionToken, threadId: 'thread9' });
+    expect(peeked.ok).toBe(true);
+    expect(peeked.thread.messages).toHaveLength(2);
+    expect(peeked.thread.messages[1].isUnread).toBe(true);
+    expect(thread.markRead).not.toHaveBeenCalled();
+    expect(app.post({ action: 'peek_thread', threadId: 'thread9' })).toEqual(denied);
   });
 });
 
