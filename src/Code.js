@@ -8,6 +8,177 @@ const MAX_MESSAGE_LENGTH = 20000;
 // escaping can double some characters, so their body budget is larger.
 const MAX_COMPOSE_BODY_LENGTH = 45000;
 
+// --- UrlFetch consumption metering ---
+// Counts UrlFetchApp calls per Pacific-Time day (the daily UrlFetch
+// quota resets at midnight Pacific Time) in script properties under
+// urlfetch_count_YYYY-MM-DD, keeping the most recent 14 days. Read
+// back via action=urlfetch_stats. Metering is best-effort: a failure
+// here must never break the main flow, and it uses no UrlFetch itself.
+const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
+
+const urlFetchPacificDate_ = (nowMs) => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const byType = {};
+  parts.forEach((part) => { byType[part.type] = part.value; });
+  return `${byType.year}-${byType.month}-${byType.day}`;
+};
+
+// Counts are buffered in execution memory and written to script
+// properties only on flush: when 50 or more are pending, when the
+// next fetch happens 10+ seconds after the first pending count and
+// 20 or more are pending, when stats are read (any pending count),
+// and at the exit of the main entry points (doGet/doPost and the
+// main triggers) when 20 or more are pending. Below 20 pending at
+// exit (or on the 10-second check) the counts are discarded without
+// touching properties, so a one-fetch execution does no property
+// read/write at all. Metering is therefore best-effort and
+// under-counts small executions; it must never break the main flow.
+// A flush is one getProperty + one setProperty per pending day
+// (normally one day), held under the script lock so concurrent
+// executions cannot overwrite each other's increments.
+let urlFetchPending_ = {};
+let urlFetchPendingTotal_ = 0;
+let urlFetchPendingSinceMs_ = 0;
+let urlFetchPrunedDate_ = '';
+
+const URLFETCH_FLUSH_MIN_PENDING_ = 20;
+
+const discardUrlFetchPending_ = () => {
+  urlFetchPending_ = {};
+  urlFetchPendingTotal_ = 0;
+  urlFetchPendingSinceMs_ = 0;
+};
+
+function flushUrlFetchCount_() {
+  let lock = null;
+  let lockAcquired = false;
+  try {
+    if (!urlFetchPendingTotal_) return true;
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return false;
+    // Serialize the get+set below under the script lock so concurrent
+    // executions cannot read the same current value and overwrite
+    // each other's increments. If this execution already holds the
+    // script lock, the flush is already serialized and must not
+    // release the outer lock. If the lock cannot be obtained
+    // quickly, discard the pending counts (best-effort under-count)
+    // rather than block the main flow or write unlocked. Where
+    // LockService is unavailable (tests, other environments), flush
+    // without it instead of breaking.
+    try {
+      if (typeof LockService !== 'undefined' && LockService && LockService.getScriptLock) {
+        lock = LockService.getScriptLock();
+      }
+    } catch (err) { lock = null; }
+    if (lock && typeof lock.tryLock === 'function') {
+      let alreadyHeld = false;
+      try {
+        alreadyHeld = typeof lock.hasLock === 'function' && lock.hasLock();
+      } catch (err) { alreadyHeld = false; }
+      if (!alreadyHeld) {
+        let obtained = false;
+        try { obtained = lock.tryLock(1000); } catch (err) { obtained = false; }
+        if (!obtained) {
+          discardUrlFetchPending_();
+          return false;
+        }
+        lockAcquired = true;
+      }
+    }
+    const properties = PropertiesService.getScriptProperties();
+    Object.keys(urlFetchPending_).sort().forEach((date) => {
+      const key = 'urlfetch_count_' + date;
+      const current = parseInt(properties.getProperty(key) || '0', 10);
+      properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + urlFetchPending_[date]));
+      urlFetchPendingTotal_ -= urlFetchPending_[date];
+      delete urlFetchPending_[date];
+    });
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = 0;
+    // Prune keys older than the most recent 14 days (today + 13),
+    // at most once per Pacific day per execution.
+    const today = urlFetchPacificDate_(Date.now());
+    if (urlFetchPrunedDate_ !== today && properties.getProperties && properties.deleteProperty) {
+      urlFetchPrunedDate_ = today;
+      const cutoffMs = Date.parse(`${today}T00:00:00Z`) - 13 * 24 * 60 * 60 * 1000;
+      Object.keys(properties.getProperties() || {}).forEach((k) => {
+        const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+        if (match && Date.parse(`${match[1]}T00:00:00Z`) < cutoffMs) {
+          properties.deleteProperty(k);
+        }
+      });
+    }
+    return !urlFetchPendingTotal_;
+  } catch (err) { /* metering must never break the main flow */ return false; } finally {
+    if (lockAcquired && lock && typeof lock.releaseLock === 'function') {
+      try { lock.releaseLock(); } catch (err) { /* ignore */ }
+    }
+  }
+}
+
+// Entry-point exit flush: only write properties when at least 20
+// counts are pending. Smaller pending counts are discarded, so a
+// one-fetch execution does no property read/write at all; metering
+// is best-effort and under-counts such small executions.
+function flushUrlFetchCountAtExit_() {
+  if (urlFetchPendingTotal_ < URLFETCH_FLUSH_MIN_PENDING_) {
+    discardUrlFetchPending_();
+    return true;
+  }
+  return flushUrlFetchCount_();
+}
+
+const meterUrlFetch_ = (count) => {
+  try {
+    const n = Math.floor(Number(count));
+    if (!Number.isFinite(n) || n < 1) return;
+    const nowMs = Date.now();
+    if (urlFetchPendingTotal_ >= URLFETCH_FLUSH_MIN_PENDING_ && urlFetchPendingSinceMs_
+      && nowMs - urlFetchPendingSinceMs_ >= 10000
+      && !flushUrlFetchCount_()) {
+      // Back off after a failed flush instead of retrying the
+      // property write on every following fetch.
+      urlFetchPendingSinceMs_ = nowMs;
+    }
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = nowMs;
+    const date = urlFetchPacificDate_(nowMs);
+    urlFetchPending_[date] = (urlFetchPending_[date] || 0) + n;
+    urlFetchPendingTotal_ += n;
+    if (urlFetchPendingTotal_ >= 50) flushUrlFetchCount_();
+  } catch (err) { /* metering must never break the main flow */ }
+};
+
+const urlFetchStats_ = () => {
+  flushUrlFetchCount_();
+  const counts = {};
+  try {
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return counts;
+    const all = PropertiesService.getScriptProperties().getProperties() || {};
+    Object.keys(all).sort().forEach((k) => {
+      const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+      if (match) {
+        const n = parseInt(all[k], 10);
+        counts[match[1]] = Number.isNaN(n) ? 0 : n;
+      }
+    });
+  } catch (err) { /* return whatever was collected */ }
+  return counts;
+};
+
+const fetchMetered_ = (...args) => {
+  meterUrlFetch_(1);
+  return UrlFetchApp.fetch(...args);
+};
+
+const fetchAllMetered_ = (requests) => {
+  // fetchAll consumes one UrlFetch quota unit per request.
+  meterUrlFetch_(Array.isArray(requests) ? requests.length : 0);
+  return UrlFetchApp.fetchAll(requests);
+};
+
 function normalizedEmail(value) {
   if (typeof value !== 'string') return null;
   const address = value.trim().toLowerCase();
@@ -46,7 +217,7 @@ function getGoogleKeys() {
   const cache = CacheService.getScriptCache();
   const cached = cache.get(GOOGLE_JWKS_CACHE_KEY);
   if (cached !== null) return JSON.parse(cached);
-  const response = UrlFetchApp.fetch(GOOGLE_JWKS_URL, {
+  const response = fetchMetered_(GOOGLE_JWKS_URL, {
     muteHttpExceptions: true,
     followRedirects: false,
   });
@@ -109,12 +280,15 @@ function validateSession(token, settings, now) {
       !/^[\w-]+\.[\w-]{43}$/.test(token)) return null;
   const [payload, signature] = token.split('.');
   if (!equalSignature(sessionSignature(payload, settings.secret), signature)) return null;
-  const { email, sub, iat, exp } = jwtJson(payload);
+  const { email, sub, iat, exp, share } = jwtJson(payload);
   if (!Number.isSafeInteger(iat) || !Number.isSafeInteger(exp) ||
       iat > now || exp <= now || exp - iat !== SESSION_TTL_MS ||
       normalizedEmail(email) !== email || !isAllowedEmail(email, settings.allowlist) ||
       typeof sub !== 'string') return null;
-  return { email, sub, expiresAt: new Date(exp).toISOString() };
+  // Sessions exchanged from a share link carry share:true (signed
+  // into the payload) so owner-only actions can tell them apart
+  // from a Google sign-in session for the same identity.
+  return { email, sub, share: share === true, expiresAt: new Date(exp).toISOString() };
 }
 
 function authSettings() {
@@ -242,7 +416,7 @@ function authorizedRssQuery(event) {
   return equalSignature(sessionSignature('rss/v1', token), sessionSignature('rss/v1', value));
 }
 
-function doGet(event) {
+function doGetInner_(event) {
   try {
     const payload = zePayloadOutput(event);
     if (payload) {
@@ -263,6 +437,14 @@ function doGet(event) {
     // No credential or data is returned when configuration or verification fails.
   }
   return authOutput({ ok: false });
+}
+
+function doGet(event) {
+  try {
+    return doGetInner_(event);
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
 }
 
 const COMPOSE_CONFIRM_WINDOW_MS = 5 * 60 * 1000;
@@ -435,7 +617,7 @@ function callZeSend(attempt) {
   const settings = zeSettings();
   if (!settings) return 'unknown';
   try {
-    const response = UrlFetchApp.fetch(settings.sendUrl.replace(/\/+$/, '') + '/' + encodeURIComponent(attempt), {
+    const response = fetchMetered_(settings.sendUrl.replace(/\/+$/, '') + '/' + encodeURIComponent(attempt), {
       method: 'get',
       headers: { 'X-Api-Token': settings.apiToken },
       muteHttpExceptions: true,
@@ -861,7 +1043,7 @@ function apiThreadOrder(query, pageStart) {
         '?maxResults=' + API_MESSAGES_PER_PAGE +
         '&q=' + encodeURIComponent(query) +
         (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
-      const response = UrlFetchApp.fetch(url, {
+      const response = fetchMetered_(url, {
         headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
         muteHttpExceptions: true,
       });
@@ -930,7 +1112,7 @@ function fetchThreadMetadata(ids) {
 function fetchThreadMetadataEach(ids) {
   try {
     const token = ScriptApp.getOAuthToken();
-    return UrlFetchApp.fetchAll(ids.map(id => ({
+    return fetchAllMetered_(ids.map(id => ({
       url: API_THREADS_URL + encodeURIComponent(id) + THREAD_SUMMARY_QUERY,
       headers: { Authorization: 'Bearer ' + token },
       muteHttpExceptions: true,
@@ -949,7 +1131,7 @@ function fetchThreadMetadataBatch(ids) {
       'Content-ID: <item' + index + '>\r\n\r\n' +
       'GET /gmail/v1/users/me/threads/' + encodeURIComponent(id) + THREAD_SUMMARY_QUERY + ' HTTP/1.1\r\n' +
       'Host: gmail.googleapis.com\r\n\r\n');
-    const response = UrlFetchApp.fetch(API_BATCH_URL, {
+    const response = fetchMetered_(API_BATCH_URL, {
       method: 'post',
       headers: { Authorization: 'Bearer ' + token },
       contentType: 'multipart/mixed; boundary=' + API_BATCH_BOUNDARY,
@@ -1753,7 +1935,7 @@ function validateShareIdentity(token, now) {
   const sub = properties.getProperty('SHARE_SUB');
   if (!hash || !email || !sub || !Number.isSafeInteger(expiresAt) || expiresAt <= now) return null;
   if (!equalSignature(hash, shareTokenHash(token))) return null;
-  return { email, sub };
+  return { email, sub, share: true };
 }
 
 function doPost(event) {
@@ -1778,7 +1960,7 @@ function doPost(event) {
     if (body?.action === 'imessage_ingest') {
       return authOutput(imessageIngest(body, Date.now()));
     }
-    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', 'send_status', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...PEEK_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
+    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', 'send_status', 'urlfetch_stats', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...PEEK_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });
     }
     const settings = authSettings();
@@ -1793,6 +1975,11 @@ function doPost(event) {
       if (identity) return authOutput({ ok: true, ...issueSession(identity, settings.secret, now) });
     } else {
       const session = validateSession(body.sessionToken, settings, now);
+      // Owner-only: a session exchanged from a share link does not
+      // qualify, even though it carries the owner's identity.
+      if (session && !session.share && body.action === 'urlfetch_stats') {
+        return authOutput({ ok: true, counts: urlFetchStats_() });
+      }
       if (session && body.action === 'validate_session') {
         return authOutput({ ok: true, expiresAt: session.expiresAt });
       }
@@ -1812,6 +1999,8 @@ function doPost(event) {
     }
   } catch {
     // Do not log credentials, token payloads, or upstream response details.
+  } finally {
+    flushUrlFetchCountAtExit_();
   }
   return authOutput({ ok: false });
 }
