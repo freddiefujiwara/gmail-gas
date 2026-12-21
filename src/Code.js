@@ -28,29 +28,72 @@ const urlFetchPacificDate_ = (nowMs) => {
   return `${byType.year}-${byType.month}-${byType.day}`;
 };
 
-const meterUrlFetch_ = (count) => {
+// Counts are buffered in execution memory and written to script
+// properties only on flush: when 50 or more are pending, when the
+// next fetch happens 10+ seconds after the first pending count, when
+// stats are read, and at the exit of the main entry points
+// (doGet/doPost and the main triggers). A flush is one getProperty +
+// one setProperty per pending day (normally one day), so a busy
+// execution no longer writes properties on every fetch. Counts from
+// an execution that dies before any flush are lost; metering is
+// best-effort and must never break the main flow.
+let urlFetchPending_ = {};
+let urlFetchPendingTotal_ = 0;
+let urlFetchPendingSinceMs_ = 0;
+let urlFetchPrunedDate_ = '';
+
+function flushUrlFetchCount_() {
   try {
-    if (!count || count < 1) return;
-    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return;
+    if (!urlFetchPendingTotal_) return true;
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return false;
     const properties = PropertiesService.getScriptProperties();
+    Object.keys(urlFetchPending_).sort().forEach((date) => {
+      const key = 'urlfetch_count_' + date;
+      const current = parseInt(properties.getProperty(key) || '0', 10);
+      properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + urlFetchPending_[date]));
+      urlFetchPendingTotal_ -= urlFetchPending_[date];
+      delete urlFetchPending_[date];
+    });
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = 0;
+    // Prune keys older than the most recent 14 days (today + 13),
+    // at most once per Pacific day per execution.
     const today = urlFetchPacificDate_(Date.now());
-    const key = URLFETCH_COUNT_PREFIX_ + today;
-    const current = parseInt(properties.getProperty(key) || '0', 10);
-    properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + count));
-    // Prune keys older than the most recent 14 days (today + 13).
-    if (properties.getProperties && properties.deleteProperty) {
+    if (urlFetchPrunedDate_ !== today && properties.getProperties && properties.deleteProperty) {
+      urlFetchPrunedDate_ = today;
       const cutoffMs = Date.parse(`${today}T00:00:00Z`) - 13 * 24 * 60 * 60 * 1000;
-      Object.keys(properties.getProperties()).forEach((k) => {
+      Object.keys(properties.getProperties() || {}).forEach((k) => {
         const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
         if (match && Date.parse(`${match[1]}T00:00:00Z`) < cutoffMs) {
           properties.deleteProperty(k);
         }
       });
     }
+    return !urlFetchPendingTotal_;
+  } catch (err) { /* metering must never break the main flow */ return false; }
+}
+
+const meterUrlFetch_ = (count) => {
+  try {
+    const n = Math.floor(Number(count));
+    if (!Number.isFinite(n) || n < 1) return;
+    const nowMs = Date.now();
+    if (urlFetchPendingTotal_ > 0 && urlFetchPendingSinceMs_
+      && nowMs - urlFetchPendingSinceMs_ >= 10000
+      && !flushUrlFetchCount_()) {
+      // Back off after a failed flush instead of retrying the
+      // property write on every following fetch.
+      urlFetchPendingSinceMs_ = nowMs;
+    }
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = nowMs;
+    const date = urlFetchPacificDate_(nowMs);
+    urlFetchPending_[date] = (urlFetchPending_[date] || 0) + n;
+    urlFetchPendingTotal_ += n;
+    if (urlFetchPendingTotal_ >= 50) flushUrlFetchCount_();
   } catch (err) { /* metering must never break the main flow */ }
 };
 
 const urlFetchStats_ = () => {
+  flushUrlFetchCount_();
   const counts = {};
   try {
     if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return counts;
@@ -311,7 +354,7 @@ function authorizedRssQuery(event) {
   return equalSignature(sessionSignature('rss/v1', token), sessionSignature('rss/v1', value));
 }
 
-function doGet(event) {
+function doGetInner_(event) {
   try {
     const payload = zePayloadOutput(event);
     if (payload) {
@@ -332,6 +375,14 @@ function doGet(event) {
     // No credential or data is returned when configuration or verification fails.
   }
   return authOutput({ ok: false });
+}
+
+function doGet(event) {
+  try {
+    return doGetInner_(event);
+  } finally {
+    flushUrlFetchCount_();
+  }
 }
 
 const COMPOSE_CONFIRM_WINDOW_MS = 5 * 60 * 1000;
@@ -1884,6 +1935,8 @@ function doPost(event) {
     }
   } catch {
     // Do not log credentials, token payloads, or upstream response details.
+  } finally {
+    flushUrlFetchCount_();
   }
   return authOutput({ ok: false });
 }

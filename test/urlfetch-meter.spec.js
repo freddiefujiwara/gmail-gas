@@ -57,8 +57,9 @@ function fixture(seed = {}) {
   }));
   const fetchAll = vi.fn(requests => requests.map(() => ({ getResponseCode: () => 200 })));
   const cache = new Map();
+  let currentNow = now;
   const context = createContext({
-    Date: class extends Date { static now() { return now; } },
+    Date: class extends Date { static now() { return currentNow; } },
     PropertiesService: { getScriptProperties: () => ({
       getProperty: key => properties[key] ?? null,
       setProperty: (key, value) => { properties[key] = String(value); },
@@ -93,7 +94,7 @@ function fixture(seed = {}) {
   const post = body => context.doPost({
     postData: { type: 'text/plain;charset=UTF-8', contents: JSON.stringify(body) },
   });
-  return { context, properties, fetch, fetchAll, post };
+  return { context, properties, fetch, fetchAll, post, advance: ms => { currentNow += ms; } };
 }
 
 describe('UrlFetch consumption metering', () => {
@@ -126,6 +127,9 @@ describe('UrlFetch consumption metering', () => {
     expect(responses).toHaveLength(3);
     expect(app.fetchAll).toHaveBeenCalledTimes(1);
     expect(app.fetchAll.mock.calls[0][0]).toHaveLength(3);
+    // Buffered in memory: no property write until a flush.
+    expect(app.properties[`urlfetch_count_${today}`]).toBeUndefined();
+    app.context.flushUrlFetchCount_();
     expect(app.properties[`urlfetch_count_${today}`]).toBe('3');
   });
 
@@ -137,5 +141,39 @@ describe('UrlFetch consumption metering', () => {
     const responses = app.context.fetchThreadMetadataEach(['thread-a']);
     expect(responses).toHaveLength(1);
     expect(app.fetchAll).toHaveBeenCalledTimes(1);
+  });
+  it('flushes automatically at 50 pending and on the next fetch after 10 seconds', () => {
+    const today = pacificDate(now);
+    const app = fixture();
+    app.context.fetchThreadMetadataEach(
+      Array.from({ length: 49 }, (_, i) => `thread-${i}`));
+    expect(app.properties[`urlfetch_count_${today}`]).toBeUndefined();
+    app.context.fetchThreadMetadataEach(['thread-49']);
+    expect(app.properties[`urlfetch_count_${today}`]).toBe('50');
+
+    const later = fixture();
+    later.context.fetchThreadMetadataEach(['thread-a']);
+    later.advance(9999);
+    later.context.fetchThreadMetadataEach(['thread-b']);
+    expect(later.properties[`urlfetch_count_${today}`]).toBeUndefined();
+    later.advance(1);
+    later.context.fetchThreadMetadataEach(['thread-c']);
+    expect(later.properties[`urlfetch_count_${today}`]).toBe('2');
+    later.context.flushUrlFetchCount_();
+    expect(later.properties[`urlfetch_count_${today}`]).toBe('3');
+  });
+
+  it('flushes pending counts at doPost exit and before stats are read', () => {
+    const today = pacificDate(now);
+    const app = fixture();
+    app.context.fetchThreadMetadataEach(['thread-a', 'thread-b']);
+    expect(app.properties[`urlfetch_count_${today}`]).toBeUndefined();
+    const login = app.post({ action: 'exchange_session', idToken: idToken() });
+    expect(login.ok).toBe(true);
+    // 2 buffered + 1 JWKS fetch, flushed when doPost returned.
+    expect(app.properties[`urlfetch_count_${today}`]).toBe('3');
+    app.context.fetchThreadMetadataEach(['thread-c']);
+    const stats = app.post({ action: 'urlfetch_stats', sessionToken: login.sessionToken });
+    expect(stats).toEqual({ ok: true, counts: { [today]: 4 } });
   });
 });
