@@ -8,6 +8,75 @@ const MAX_MESSAGE_LENGTH = 20000;
 // escaping can double some characters, so their body budget is larger.
 const MAX_COMPOSE_BODY_LENGTH = 45000;
 
+// --- UrlFetch consumption metering ---
+// Counts UrlFetchApp calls per Pacific-Time day (the daily UrlFetch
+// quota resets at midnight Pacific Time) in script properties under
+// urlfetch_count_YYYY-MM-DD, keeping the most recent 14 days. Read
+// back via action=urlfetch_stats. Metering is best-effort: a failure
+// here must never break the main flow, and it uses no UrlFetch itself.
+const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
+
+const urlFetchPacificDate_ = (nowMs) => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const byType = {};
+  parts.forEach((part) => { byType[part.type] = part.value; });
+  return `${byType.year}-${byType.month}-${byType.day}`;
+};
+
+const meterUrlFetch_ = (count) => {
+  try {
+    if (!count || count < 1) return;
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return;
+    const properties = PropertiesService.getScriptProperties();
+    const today = urlFetchPacificDate_(Date.now());
+    const key = URLFETCH_COUNT_PREFIX_ + today;
+    const current = parseInt(properties.getProperty(key) || '0', 10);
+    properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + count));
+    // Prune keys older than the most recent 14 days (today + 13).
+    if (properties.getProperties && properties.deleteProperty) {
+      const cutoffMs = Date.parse(`${today}T00:00:00Z`) - 13 * 24 * 60 * 60 * 1000;
+      Object.keys(properties.getProperties()).forEach((k) => {
+        const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+        if (match && Date.parse(`${match[1]}T00:00:00Z`) < cutoffMs) {
+          properties.deleteProperty(k);
+        }
+      });
+    }
+  } catch (err) { /* metering must never break the main flow */ }
+};
+
+const urlFetchStats_ = () => {
+  const counts = {};
+  try {
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return counts;
+    const all = PropertiesService.getScriptProperties().getProperties() || {};
+    Object.keys(all).sort().forEach((k) => {
+      const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+      if (match) {
+        const n = parseInt(all[k], 10);
+        counts[match[1]] = Number.isNaN(n) ? 0 : n;
+      }
+    });
+  } catch (err) { /* return whatever was collected */ }
+  return counts;
+};
+
+const fetchMetered_ = (...args) => {
+  meterUrlFetch_(1);
+  return UrlFetchApp.fetch(...args);
+};
+
+const fetchAllMetered_ = (requests) => {
+  // fetchAll consumes one UrlFetch quota unit per request.
+  meterUrlFetch_(Array.isArray(requests) ? requests.length : 0);
+  return UrlFetchApp.fetchAll(requests);
+};
+
 function normalizedEmail(value) {
   if (typeof value !== 'string') return null;
   const address = value.trim().toLowerCase();
@@ -46,7 +115,7 @@ function getGoogleKeys() {
   const cache = CacheService.getScriptCache();
   const cached = cache.get(GOOGLE_JWKS_CACHE_KEY);
   if (cached !== null) return JSON.parse(cached);
-  const response = UrlFetchApp.fetch(GOOGLE_JWKS_URL, {
+  const response = fetchMetered_(GOOGLE_JWKS_URL, {
     muteHttpExceptions: true,
     followRedirects: false,
   });
@@ -435,7 +504,7 @@ function callZeSend(attempt) {
   const settings = zeSettings();
   if (!settings) return 'unknown';
   try {
-    const response = UrlFetchApp.fetch(settings.sendUrl.replace(/\/+$/, '') + '/' + encodeURIComponent(attempt), {
+    const response = fetchMetered_(settings.sendUrl.replace(/\/+$/, '') + '/' + encodeURIComponent(attempt), {
       method: 'get',
       headers: { 'X-Api-Token': settings.apiToken },
       muteHttpExceptions: true,
@@ -861,7 +930,7 @@ function apiThreadOrder(query, pageStart) {
         '?maxResults=' + API_MESSAGES_PER_PAGE +
         '&q=' + encodeURIComponent(query) +
         (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
-      const response = UrlFetchApp.fetch(url, {
+      const response = fetchMetered_(url, {
         headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
         muteHttpExceptions: true,
       });
@@ -930,7 +999,7 @@ function fetchThreadMetadata(ids) {
 function fetchThreadMetadataEach(ids) {
   try {
     const token = ScriptApp.getOAuthToken();
-    return UrlFetchApp.fetchAll(ids.map(id => ({
+    return fetchAllMetered_(ids.map(id => ({
       url: API_THREADS_URL + encodeURIComponent(id) + THREAD_SUMMARY_QUERY,
       headers: { Authorization: 'Bearer ' + token },
       muteHttpExceptions: true,
@@ -949,7 +1018,7 @@ function fetchThreadMetadataBatch(ids) {
       'Content-ID: <item' + index + '>\r\n\r\n' +
       'GET /gmail/v1/users/me/threads/' + encodeURIComponent(id) + THREAD_SUMMARY_QUERY + ' HTTP/1.1\r\n' +
       'Host: gmail.googleapis.com\r\n\r\n');
-    const response = UrlFetchApp.fetch(API_BATCH_URL, {
+    const response = fetchMetered_(API_BATCH_URL, {
       method: 'post',
       headers: { Authorization: 'Bearer ' + token },
       contentType: 'multipart/mixed; boundary=' + API_BATCH_BOUNDARY,
@@ -1778,7 +1847,7 @@ function doPost(event) {
     if (body?.action === 'imessage_ingest') {
       return authOutput(imessageIngest(body, Date.now()));
     }
-    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', 'send_status', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...PEEK_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
+    if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', 'send_status', 'urlfetch_stats', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...PEEK_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });
     }
     const settings = authSettings();
@@ -1793,6 +1862,9 @@ function doPost(event) {
       if (identity) return authOutput({ ok: true, ...issueSession(identity, settings.secret, now) });
     } else {
       const session = validateSession(body.sessionToken, settings, now);
+      if (session && body.action === 'urlfetch_stats') {
+        return authOutput({ ok: true, counts: urlFetchStats_() });
+      }
       if (session && body.action === 'validate_session') {
         return authOutput({ ok: true, expiresAt: session.expiresAt });
       }
