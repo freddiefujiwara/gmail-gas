@@ -308,6 +308,20 @@ function accountEmail() {
   }
 }
 
+// Anonymous web app execution gives Session.getEffectiveUser() no
+// email, so the account address cannot always be read from the
+// runtime. When ALLOWED_EMAILS holds exactly one address, that is
+// the account this project sends as; with several, there is no
+// safe guess and callers must fail closed (same rule as
+// imessageRecipient below).
+function soleAllowedEmail() {
+  const allowlist = PropertiesService.getScriptProperties().getProperty('ALLOWED_EMAILS');
+  if (typeof allowlist !== 'string') return null;
+  const addresses = [...new Set(allowlist.split(/[\s,;]+/)
+    .map(value => normalizedEmail(value)).filter(Boolean))];
+  return addresses.length === 1 ? addresses[0] : null;
+}
+
 // The ze.gs sender addresses the owner may pick from, as full addresses.
 // The list itself lives in a script property so no alias list or
 // home-server detail is baked into this public repository.
@@ -327,7 +341,7 @@ function senderChoice(value) {
   if (typeof value !== 'string') return null;
   const from = value.trim().toLowerCase();
   if (!validAddress(from)) return null;
-  const account = accountEmail().toLowerCase();
+  const account = accountEmail().toLowerCase() || soleAllowedEmail() || '';
   if (account && from === account) return { from, route: 'gmail' };
   if (from.endsWith('@ze.gs')) {
     const known = zeSenderAddresses();
@@ -1282,7 +1296,10 @@ function bridgePreview(body) {
 
 function bridgeLiveSend(body) {
   const draft = composeDraft(body);
-  if (!draft) return { ok: false, error: 'invalid_request' };
+  // The bridge only ever sends through GmailApp as the deploying
+  // account. A ze.gs sender would silently go out from the wrong
+  // address, so fail closed instead of ignoring the route.
+  if (!draft || draft.route !== 'gmail') return { ok: false, error: 'invalid_request' };
   let thread = null;
   try {
     thread = GmailApp.sendEmail(draft.to, draft.subject, draft.message);
@@ -1595,11 +1612,7 @@ function imessageRecipient() {
   }
   const account = normalizedEmail(accountEmail());
   if (account) return account;
-  const allowlist = properties.getProperty('ALLOWED_EMAILS');
-  if (typeof allowlist !== 'string') return null;
-  const addresses = [...new Set(allowlist.split(/[\s,;]+/)
-    .map(value => normalizedEmail(value)).filter(Boolean))];
-  return addresses.length === 1 ? addresses[0] : null;
+  return soleAllowedEmail();
 }
 
 // The sender is a display string from the phone, not an address. It is
