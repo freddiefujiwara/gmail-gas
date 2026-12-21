@@ -221,12 +221,15 @@ function validateSession(token, settings, now) {
       !/^[\w-]+\.[\w-]{43}$/.test(token)) return null;
   const [payload, signature] = token.split('.');
   if (!equalSignature(sessionSignature(payload, settings.secret), signature)) return null;
-  const { email, sub, iat, exp } = jwtJson(payload);
+  const { email, sub, iat, exp, share } = jwtJson(payload);
   if (!Number.isSafeInteger(iat) || !Number.isSafeInteger(exp) ||
       iat > now || exp <= now || exp - iat !== SESSION_TTL_MS ||
       normalizedEmail(email) !== email || !isAllowedEmail(email, settings.allowlist) ||
       typeof sub !== 'string') return null;
-  return { email, sub, expiresAt: new Date(exp).toISOString() };
+  // Sessions exchanged from a share link carry share:true (signed
+  // into the payload) so owner-only actions can tell them apart
+  // from a Google sign-in session for the same identity.
+  return { email, sub, share: share === true, expiresAt: new Date(exp).toISOString() };
 }
 
 function authSettings() {
@@ -1873,7 +1876,7 @@ function validateShareIdentity(token, now) {
   const sub = properties.getProperty('SHARE_SUB');
   if (!hash || !email || !sub || !Number.isSafeInteger(expiresAt) || expiresAt <= now) return null;
   if (!equalSignature(hash, shareTokenHash(token))) return null;
-  return { email, sub };
+  return { email, sub, share: true };
 }
 
 function doPost(event) {
@@ -1913,7 +1916,9 @@ function doPost(event) {
       if (identity) return authOutput({ ok: true, ...issueSession(identity, settings.secret, now) });
     } else {
       const session = validateSession(body.sessionToken, settings, now);
-      if (session && body.action === 'urlfetch_stats') {
+      // Owner-only: a session exchanged from a share link does not
+      // qualify, even though it carries the owner's identity.
+      if (session && !session.share && body.action === 'urlfetch_stats') {
         return authOutput({ ok: true, counts: urlFetchStats_() });
       }
       if (session && body.action === 'validate_session') {

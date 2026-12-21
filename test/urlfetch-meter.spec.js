@@ -176,4 +176,19 @@ describe('UrlFetch consumption metering', () => {
     const stats = app.post({ action: 'urlfetch_stats', sessionToken: login.sessionToken });
     expect(stats).toEqual({ ok: true, counts: { [today]: 4 } });
   });
+  it('rejects urlfetch_stats for a session exchanged from a share link', () => {
+    const app = fixture();
+    const login = app.post({ action: 'exchange_session', idToken: idToken() });
+    expect(login.ok).toBe(true);
+    const issued = app.post({ action: 'issue_share_link', sessionToken: login.sessionToken });
+    expect(issued.ok).toBe(true);
+    const shared = app.post({ action: 'validate_share', share_token: issued.token });
+    expect(shared.ok).toBe(true);
+    expect(app.post({ action: 'validate_session', sessionToken: shared.sessionToken }).ok)
+      .toBe(true);
+    expect(app.post({ action: 'urlfetch_stats', sessionToken: shared.sessionToken }))
+      .toEqual({ ok: false });
+    expect(app.post({ action: 'urlfetch_stats', sessionToken: login.sessionToken }).ok)
+      .toBe(true);
+  });
 });
