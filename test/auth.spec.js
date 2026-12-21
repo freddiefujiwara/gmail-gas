@@ -666,10 +666,10 @@ describe('ai-gas bridge live', () => {
       getMessages() { return this.messages; },
     };
   }
-  function setup(threads = []) {
+  function setup(threads = [], extra = {}) {
     const sendEmail = vi.fn(() => ({ getId: () => 'thread-new' }));
     const search = vi.fn(() => threads);
-    const app = fixture({ GmailApp: { sendEmail, search } });
+    const app = fixture({ GmailApp: { sendEmail, search }, ...extra });
     app.properties.API_TOKEN = token;
     app.properties.BRIDGE_MODE = 'live';
     return { app, sendEmail, search };
@@ -696,6 +696,34 @@ describe('ai-gas bridge live', () => {
     const failed = app.post(send);
     expect(failed).toEqual({ ok: false, error: 'delivery_unconfirmed' });
     expect(JSON.stringify(failed)).not.toContain('smtp');
+  });
+
+  it('recognises the account sender anonymously only via a sole allowlisted address', () => {
+    // Regression: anonymous execution has no effective-user email,
+    // so a bridge_send naming the account as From was rejected as
+    // an unknown sender and the mail never left.
+    const anonymous = { Session: { getEffectiveUser: () => ({ getEmail: () => '' }) } };
+    const send = { ...base, action: 'bridge_send', from: gmail, to: muse, subject: tag + ' q', message: 'body' };
+    const sole = setup([], anonymous);
+    sole.app.properties.ALLOWED_EMAILS = gmail;
+    expect(sole.app.post(send)).toEqual({ ok: true, mode: 'live', sent: true, ref: 'live-send:thread-new' });
+    expect(sole.sendEmail).toHaveBeenCalledExactlyOnceWith(muse, tag + ' q', 'body');
+    // Several allowlisted addresses: no safe guess, fail closed.
+    const several = setup([], anonymous);
+    expect(several.app.post(send)).toEqual({ ok: false, error: 'invalid_request' });
+    expect(several.sendEmail).not.toHaveBeenCalled();
+    // A sender that is not the account still fails closed.
+    const other = setup([], anonymous);
+    other.app.properties.ALLOWED_EMAILS = gmail;
+    expect(other.app.post({ ...send, from: work })).toEqual({ ok: false, error: 'invalid_request' });
+    expect(other.sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('does not silently send a ze.gs sender through Gmail', () => {
+    const { app, sendEmail } = setup();
+    const send = { ...base, action: 'bridge_send', from: 'sender@ze.gs', to: muse, subject: tag + ' q', message: 'body' };
+    expect(app.post(send)).toEqual({ ok: false, error: 'invalid_request' });
+    expect(sendEmail).not.toHaveBeenCalled();
   });
 
   it('replies to the newest Muse message and archives every tagged thread', () => {
