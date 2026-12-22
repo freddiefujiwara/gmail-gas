@@ -12,7 +12,8 @@ const MAX_COMPOSE_BODY_LENGTH = 45000;
 // Counts UrlFetchApp calls per Pacific-Time day (the daily UrlFetch
 // quota resets at midnight Pacific Time) in script properties under
 // urlfetch_count_YYYY-MM-DD, keeping the most recent 14 days. Read
-// back via action=urlfetch_stats. Metering is best-effort: a failure
+// back via action=urlfetch_stats (owner session, or the dedicated
+// URLFETCH_STATS_TOKEN below). Metering is best-effort: a failure
 // here must never break the main flow, and it uses no UrlFetch itself.
 const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
 
@@ -414,6 +415,24 @@ function authorizedRssQuery(event) {
   if (typeof token !== 'string' || token.length < 32 || token.length > 512) return false;
   // Compare fixed-size HMAC results; keep RSS separate from the web session.
   return equalSignature(sessionSignature('rss/v1', token), sessionSignature('rss/v1', value));
+}
+
+// The UrlFetch counts also have a dedicated stats-only token
+// (URLFETCH_STATS_TOKEN script property, same pattern as ai-gas):
+// a collector holding only that token can read
+// action=urlfetch_stats without a live owner session, and the
+// token opens nothing else. It fails closed while the property
+// is unset or empty; owner-session authentication keeps working
+// as before, and share-link sessions still do not qualify.
+function urlFetchStatsTokenOk(body) {
+  const expected = PropertiesService.getScriptProperties()
+    .getProperty('URLFETCH_STATS_TOKEN');
+  const provided = body.token;
+  // Compare fixed-size HMAC results, like the RSS token above.
+  return typeof expected === 'string' && expected.length > 0 &&
+    typeof provided === 'string' && provided.length > 0 &&
+    equalSignature(sessionSignature('urlfetch-stats/v1', expected),
+      sessionSignature('urlfetch-stats/v1', provided));
 }
 
 function doGetInner_(event) {
@@ -1962,6 +1981,9 @@ function doPost(event) {
     }
     if (!['exchange_session', 'validate_session', 'compose_status', 'prepare_compose', 'confirm_compose', 'send_status', 'urlfetch_stats', ...READ_ACTIONS, ...DETAIL_ACTIONS, ...PEEK_ACTIONS, ...SHARE_ACTIONS].includes(body?.action)) {
       return authOutput({ ok: false });
+    }
+    if (body.action === 'urlfetch_stats' && urlFetchStatsTokenOk(body)) {
+      return authOutput({ ok: true, counts: urlFetchStats_() });
     }
     const settings = authSettings();
     if (!settings) return authOutput({ ok: false });

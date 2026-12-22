@@ -90,6 +90,14 @@ The four quick views (All Mail, Inbox, Unread, and Has Attachments) use a 10-min
 - The app uses the Gmail API batch endpoint to get thread summaries in one request. It falls back to fetchAll if that call fails. fetchAll uses a UrlFetch call for each request in the batch.
 - All apps on the account share the 20,000-call daily UrlFetch limit. The first cache refreshed every five minutes, up to 40 pages. On December 5, 2026, it used up the limit and caused other apps to fail, so the cache now fills only when requested.
 
+## UrlFetch consumption counts
+
+UrlFetch calls are counted per Pacific-Time day in script properties, because all apps on the account share the 20,000-call daily limit.
+
+- POST `{"action":"urlfetch_stats","token":"…"}` returns `{"ok":true,"counts":{"2026-12-21":12}}` with the daily counts for the most recent 14 days.
+- Set a dedicated `URLFETCH_STATS_TOKEN` script property in each environment. While it is unset or empty, or the token is wrong, the token entry returns only `{"ok":false}`. The token opens only `urlfetch_stats` and nothing else; do not reuse the ai-gas bridge token or the RSS token here.
+- A signed-in owner's session (not one exchanged from a share link) can also read the counts with `{"action":"urlfetch_stats","sessionToken":"…"}`.
+
 ## Share links
 
 Share links work like the temporary links in other apps. A signed-in user can create a link that lasts one month for a device that cannot use Google Sign-In. The URL carries the token in its `#share=` fragment. The client sends it to the backend in the `share_token` field.
