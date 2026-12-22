@@ -257,4 +257,31 @@ describe('UrlFetch consumption metering', () => {
     expect(app.post({ action: 'urlfetch_stats', sessionToken: login.sessionToken }).ok)
       .toBe(true);
   });
+  it('serves urlfetch_stats behind the dedicated URLFETCH_STATS_TOKEN only', () => {
+    const app = fixture({
+      'urlfetch_count_2026-12-21': '12',
+      URLFETCH_STATS_TOKEN: 'dummy-stats-token',
+    });
+    expect(app.post({ action: 'urlfetch_stats', token: 'dummy-stats-token' }))
+      .toEqual({ ok: true, counts: { '2026-12-21': 12 } });
+    // Wrong, empty, and non-string tokens fall through to the
+    // session gate and are refused.
+    expect(app.post({ action: 'urlfetch_stats', token: 'wrong-stats-token' }))
+      .toEqual({ ok: false });
+    expect(app.post({ action: 'urlfetch_stats', token: '' })).toEqual({ ok: false });
+    expect(app.post({ action: 'urlfetch_stats', token: 12345 })).toEqual({ ok: false });
+    // The stats token opens nothing else.
+    expect(app.post({ action: 'validate_session', token: 'dummy-stats-token' }))
+      .toEqual({ ok: false });
+    expect(app.post({ action: 'search_threads', token: 'dummy-stats-token' }))
+      .toEqual({ ok: false });
+    // While the property is unset or empty the token path fails closed.
+    delete app.properties.URLFETCH_STATS_TOKEN;
+    expect(app.post({ action: 'urlfetch_stats', token: 'dummy-stats-token' }))
+      .toEqual({ ok: false });
+    app.properties.URLFETCH_STATS_TOKEN = '';
+    expect(app.post({ action: 'urlfetch_stats', token: '' })).toEqual({ ok: false });
+    expect(app.post({ action: 'urlfetch_stats', token: 'dummy-stats-token' }))
+      .toEqual({ ok: false });
+  });
 });
