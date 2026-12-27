@@ -92,7 +92,7 @@ function fixture(extra = {}, hmacLead) {
 const denied = { ok: false };
 
 describe('built Apps Script auth', () => {
-  it('accepts signed Gmail and Workspace identities and caches the Google public keys', () => {
+  it('accepts signed Gmail and Workspace identities, fetching the JWKS once for the unknown kid and caching it to the property', () => {
     const app = fixture();
     for (const overrides of [{}, { email: work.toUpperCase(), hd: 'example.org' }]) {
       const result = app.login(idToken(overrides));
@@ -103,12 +103,49 @@ describe('built Apps Script auth', () => {
     expect(app.fetch).toHaveBeenCalledWith('https://www.googleapis.com/oauth2/v3/certs', {
       muteHttpExceptions: true, followRedirects: false,
     });
+    expect(JSON.parse(app.properties.GOOGLE_JWKS_JSON)).toEqual({ keys: [jwk] });
+  });
+
+  it('signs in with a known kid from GOOGLE_JWKS_JSON without any UrlFetch', () => {
+    const app = fixture();
+    app.properties.GOOGLE_JWKS_JSON = JSON.stringify({ keys: [jwk] });
+    app.fetch.mockImplementation(() => { throw new Error('UrlFetch must not be called'); });
+    expect(app.login(idToken({})).ok).toBe(true);
+    expect(app.fetch).not.toHaveBeenCalled();
+  });
+
+  it('uses the embedded JWKS snapshot before fetching (known embedded kid)', () => {
+    const app = fixture();
+    app.fetch.mockImplementation(() => { throw new Error('UrlFetch must not be called'); });
+    // Signed by the fixture key, so verification fails, but the
+    // embedded snapshot supplies the key without any UrlFetch.
+    const token = idToken({}, { kid: '943a3a5d7d919625a454e489b75c29adab57acba' });
+    expect(app.login(token)).toEqual(denied);
+    expect(app.fetch).not.toHaveBeenCalled();
+  });
+
+  it('fails closed for an unknown kid when the JWKS fetch fails or is invalid', () => {
+    const unavailable = fixture();
+    unavailable.properties.GOOGLE_JWKS_JSON = 'not json';
+    unavailable.fetch.mockImplementation(() => ({
+      getResponseCode: () => 503,
+      getContentText: () => '{}',
+      getHeaders: () => ({}),
+    }));
+    expect(unavailable.login(idToken({}))).toEqual(denied);
+    const invalid = fixture();
+    invalid.fetch.mockImplementation(() => ({
+      getResponseCode: () => 200,
+      getContentText: () => 'not json',
+      getHeaders: () => ({}),
+    }));
+    expect(invalid.login(idToken({}))).toEqual(denied);
   });
 
   it.each([
     { email: 'other-fixture@gmail.com' }, { email: work }, { email: work, hd: 'other.example' },
     { aud: 'wrong-client' }, { azp: 'wrong-client' }, { email_verified: false }, { iss: 'invalid' },
-    { exp: now / 1000 }, { iat: now / 1000 + 61 }, { sub: '' },
+    { exp: now / 1000 }, { iat: now / 1000 + 61 }, { nbf: now / 1000 + 3600 }, { sub: '' },
   ])('rejects ineligible claims before fetching keys: %j', overrides => {
     const app = fixture();
     expect(app.login(idToken(overrides))).toEqual(denied);

@@ -1,5 +1,37 @@
 const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
 const GOOGLE_JWKS_CACHE_KEY = 'gmail-gas/google-jwks/v1';
+// Google ID tokens are verified locally (RS256 against Google's
+// published keys; tokeninfo is never called). Keys come from the
+// GOOGLE_JWKS_JSON script property, then the embedded snapshot
+// below, then CacheService; UrlFetch is spent only when a token
+// arrives with an unknown kid (key rotation), in which case the
+// fresh JWKS is fetched once (metered) and cached back to the
+// property and CacheService. If that fetch fails, verification
+// fails closed, so a known key keeps sign-in working even while
+// the account-wide UrlFetch quota is exhausted.
+// Public keys only (fetched 2026-12-28 JST), so a fresh deploy can
+// verify sign-ins before GOOGLE_JWKS_JSON is seeded and even while
+// UrlFetch is exhausted. Rotation is handled by the fetch above.
+const EMBEDDED_GOOGLE_JWKS_ = {
+  keys: [
+    {
+      kid: '943a3a5d7d919625a454e489b75c29adab57acba',
+      kty: 'RSA',
+      alg: 'RS256',
+      use: 'sig',
+      e: 'AQAB',
+      n: 'pIpnzA2ezyEERJSxiqpLBmMeIqATH-V6iuBtKIibXEyYovujrx8niqTeO6RIyXT6uDUUv0V2kJ8V_iWYFxzXY1BqK9IfcAmjg0XUDoyTVkoyLsF0gj299LH-zw5vCvy8jmamFIZKAbKcQ5hpHvSittM1vl-6vVL-i2GxyGbMA9aY6Hq15NylS1t7ELTYfQimlnvxcb7_DM0cuS5U1SfbCZMCpKhh0nrSlYds240oxpCJOV2rBahs_Ea5c7tezS1nwVC9W_E-bR9TF6BHkC_fv-E8DcWfkI_6geaJzBhINNxBfjx-w1-WUp2Jz3YYFWEfeQjxMqu-Fg6cGxwk7V16uQ',
+    },
+    {
+      kid: '9e7b714e8bfb4ef03bac2570eb322bfb7d686ee9',
+      kty: 'RSA',
+      alg: 'RS256',
+      use: 'sig',
+      e: 'AQAB',
+      n: '7O_xgke58DhpSDJRmIMm-u4fcgxyybcqhkKLHesjVvRuhcxYWFUDkb4elTCgEZGH35JXHK0BDZzA1IDuNdum6wnHFC9emCtE0j781ZPVdpK40qBB_tCk05iJrBaeL92Ep4AznwgCUI0ETQkZHnRcHDn2u-XDlABu1a9nfi3ZNL-JYZEBioielRWvIST64Q7EADp8VglvLQTTNcIYXYSoySBlI4YLipMwJYlw49Skac2IunodvJB6z8Z8VcZKvM87uC00CZMfi6ZuIN7Qjval66BIgamM4sJ6W6aUHDFfCiDOuEQtsXo5ItWg70fItLeTpss1_pJdxkM0nzfx6ccmQQ',
+    },
+  ],
+};
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_ID_TOKEN_LENGTH = 8192;
 const MAX_AUTH_BODY_LENGTH = 12000;
@@ -197,6 +229,8 @@ function validGoogleIdentity(claims, clientId, allowlist, now) {
       !['https://accounts.google.com', 'accounts.google.com'].includes(claims.iss) ||
       !Number.isSafeInteger(claims.exp) || claims.exp <= Math.floor(now / 1000) ||
       !Number.isSafeInteger(claims.iat) || claims.iat > Math.floor(now / 1000) + 60 ||
+      (claims.nbf !== undefined &&
+        (!Number.isSafeInteger(claims.nbf) || claims.nbf > Math.floor(now / 1000) + 60)) ||
       claims.exp <= claims.iat ||
       typeof claims.sub !== 'string' || !/^[\x21-\x7e]{1,255}$/.test(claims.sub) ||
       claims.email_verified !== true) return null;
@@ -214,18 +248,47 @@ function jwtJson(encoded) {
   return JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(padded)).getDataAsString('UTF-8'));
 }
 
-function getGoogleKeys() {
+function googleKeysFromJwks_(raw) {
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return [];
+    }
+  }
+  const keys = parsed && Array.isArray(parsed.keys) ? parsed.keys : [];
+  return keys.filter(key => key && key.kty === 'RSA' &&
+    (key.use === undefined || key.use === 'sig') &&
+    (key.alg === undefined || key.alg === 'RS256') &&
+    typeof key.kid === 'string' && key.kid &&
+    typeof key.n === 'string' && key.n &&
+    typeof key.e === 'string' && key.e);
+}
+
+function getGoogleKeys(kid) {
+  const properties = PropertiesService.getScriptProperties();
+  const stored = googleKeysFromJwks_(properties.getProperty('GOOGLE_JWKS_JSON'));
+  if (stored.some(key => key.kid === kid)) return { keys: stored };
+  const embedded = googleKeysFromJwks_(EMBEDDED_GOOGLE_JWKS_);
+  if (embedded.some(key => key.kid === kid)) return { keys: embedded };
   const cache = CacheService.getScriptCache();
-  const cached = cache.get(GOOGLE_JWKS_CACHE_KEY);
-  if (cached !== null) return JSON.parse(cached);
+  const cached = googleKeysFromJwks_(cache.get(GOOGLE_JWKS_CACHE_KEY));
+  if (cached.some(key => key.kid === kid)) return { keys: cached };
+  // Unknown kid: the keys have rotated. Fetch the current JWKS once
+  // (the only UrlFetch this verification ever spends) and cache it
+  // in the script property (and CacheService) for later sign-ins.
   const response = fetchMetered_(GOOGLE_JWKS_URL, {
     muteHttpExceptions: true,
     followRedirects: false,
   });
   if (response.getResponseCode() !== 200) throw new Error('JWKS unavailable');
   const body = response.getContentText();
-  const { keys } = JSON.parse(body);
-  if (!Array.isArray(keys) || keys.length === 0) throw new Error('Invalid JWKS');
+  const keys = googleKeysFromJwks_(body);
+  if (keys.length === 0) throw new Error('Invalid JWKS');
+  try {
+    properties.setProperty('GOOGLE_JWKS_JSON', body);
+  } catch (err) { /* caching is best-effort; the fetched keys still verify */ }
   const cacheControl = Object.entries(response.getHeaders())
     .find(([key]) => key.toLowerCase() === 'cache-control');
   const maxAge = String(cacheControl?.[1] ?? '').match(/(?:^|[,\s])max-age=(\d+)/i);
@@ -234,7 +297,6 @@ function getGoogleKeys() {
   if (ttl > 0) cache.put(GOOGLE_JWKS_CACHE_KEY, body, ttl);
   return { keys };
 }
-
 function verifyGoogleIdentity(idToken, settings, now) {
   if (typeof idToken !== 'string' || idToken.length > MAX_ID_TOKEN_LENGTH ||
       !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(idToken)) return null;
@@ -246,7 +308,7 @@ function verifyGoogleIdentity(idToken, settings, now) {
 
   const identity = validGoogleIdentity(jwtJson(encodedClaims), settings.clientId, settings.allowlist, now);
   if (!identity) return null; // Avoid a remote key lookup for clearly ineligible requests.
-  const key = getGoogleKeys().keys.find(jwk => jwk.kid === header.kid &&
+  const key = getGoogleKeys(header.kid).keys.find(jwk => jwk.kid === header.kid &&
     jwk.kty === 'RSA' && jwk.alg === 'RS256' && jwk.use === 'sig');
   return key && verifyGoogleJwtSignature(idToken, key) ? identity : null;
 }

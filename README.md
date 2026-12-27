@@ -23,7 +23,7 @@ The first rollout covered Google Sign-In and session checks only. That step did 
 - Set `GOOGLE_CLIENT_ID` in each environment's script properties. Use the Google OAuth web client ID for that environment's frontend. Do not put email addresses or secrets in the repository.
 - `ALLOWED_EMAILS` is a list of full email addresses. Use commas, newlines, or spaces to separate them. For an address outside Gmail, the server also checks that the Google Workspace account is on the same domain.
 - Use a different random `SESSION_SECRET` of at least 32 bytes in each environment. You can store it in Base64. Changing it ends all sessions in that environment. If you remove an account from the list, the next access check denies it.
-- The server uses Google's public keys to check the ID token's RS256 signature. It also checks the issuer, client, expiry time, and verified email address. It does not create a session if it cannot get the keys or the setup is incomplete.
+- The server verifies the ID token locally with Google's public keys (RS256 signature; `tokeninfo` is never called). It also checks the issuer, client, expiry/not-before/issued-at times, and verified email address. Keys come from the `GOOGLE_JWKS_JSON` script property, then an embedded public-key snapshot (2026-12-28), then CacheService; UrlFetch is spent only for an unknown `kid` (key rotation), fetching the JWKS once and caching it back to `GOOGLE_JWKS_JSON`. It does not create a session if it cannot get the keys or the setup is incomplete, so a known key keeps sign-in working even while the UrlFetch quota is exhausted. `GOOGLE_JWKS_JSON` is managed by the app; no manual seeding is needed.
 
 | API | JSON body | Success response |
 | --- | --- | --- |
