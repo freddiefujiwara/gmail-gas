@@ -98,7 +98,7 @@ function fixture(seed = {}) {
 }
 
 describe('UrlFetch consumption metering', () => {
-  it('discards a one-fetch login at doPost exit and serves stats to the session', () => {
+  it('records a one-fetch login at doPost exit and serves stats to the session', () => {
     const today = pacificDate(now);
     const app = fixture({
       [`urlfetch_count_${today}`]: '41',
@@ -107,13 +107,13 @@ describe('UrlFetch consumption metering', () => {
     const login = app.post({ action: 'exchange_session', idToken: idToken() });
     expect(login.ok).toBe(true);
     expect(app.fetch).toHaveBeenCalledTimes(1);
-    // Only 1 pending (< 20) at exit: discarded without touching
-    // properties (best-effort under-count), so no write and no prune.
-    expect(app.properties[`urlfetch_count_${today}`]).toBe('41');
-    expect(app.properties['urlfetch_count_2020-01-01']).toBe('5');
+    // Flush minimum is 1 (2026-12-28): the single fetch is recorded
+    // at exit, and old days are pruned.
+    expect(app.properties[`urlfetch_count_${today}`]).toBe('42');
+    expect(app.properties['urlfetch_count_2020-01-01']).toBeUndefined();
 
     const stats = app.post({ action: 'urlfetch_stats', sessionToken: login.sessionToken });
-    expect(stats).toEqual({ ok: true, counts: { [today]: 41, '2020-01-01': 5 } });
+    expect(stats).toEqual({ ok: true, counts: { [today]: 42 } });
   });
 
   it('rejects urlfetch_stats without a session', () => {
@@ -144,7 +144,7 @@ describe('UrlFetch consumption metering', () => {
     expect(responses).toHaveLength(1);
     expect(app.fetchAll).toHaveBeenCalledTimes(1);
   });
-  it('flushes automatically at 50 pending and after 10 seconds once 20 are pending', () => {
+  it('flushes automatically at 50 pending and after 10 seconds (flush minimum 1)', () => {
     const today = pacificDate(now);
     const app = fixture();
     app.context.fetchThreadMetadataEach(
@@ -159,34 +159,30 @@ describe('UrlFetch consumption metering', () => {
     later.context.fetchThreadMetadataEach(['thread-b']);
     expect(later.properties[`urlfetch_count_${today}`]).toBeUndefined();
     later.advance(1);
-    // 10+ seconds elapsed but only 2 pending (< 20): no flush.
+    // Flush minimum is 1: pending counts flush after 10+ seconds.
     later.context.fetchThreadMetadataEach(['thread-c']);
-    expect(later.properties[`urlfetch_count_${today}`]).toBeUndefined();
+    expect(later.properties[`urlfetch_count_${today}`]).toBe('2');
     later.context.fetchThreadMetadataEach(
       Array.from({ length: 17 }, (_, i) => `thread-x${i}`));
-    expect(later.properties[`urlfetch_count_${today}`]).toBeUndefined();
-    // Now 20 are pending and 10+ seconds have elapsed: the next
-    // fetch flushes the 20; the newest count stays buffered.
     later.context.fetchThreadMetadataEach(['thread-d']);
-    expect(later.properties[`urlfetch_count_${today}`]).toBe('20');
+    expect(later.properties[`urlfetch_count_${today}`]).toBe('2');
     later.context.flushUrlFetchCount_();
     expect(later.properties[`urlfetch_count_${today}`]).toBe('21');
   });
 
-  it('discards fewer than 20 pending at doPost exit, flushes at 20 and before stats', () => {
+  it('flushes even a few pending at doPost exit and before stats', () => {
     const today = pacificDate(now);
     const app = fixture();
     app.context.fetchThreadMetadataEach(['thread-a', 'thread-b']);
     expect(app.properties[`urlfetch_count_${today}`]).toBeUndefined();
     const login = app.post({ action: 'exchange_session', idToken: idToken() });
     expect(login.ok).toBe(true);
-    // 2 buffered + 1 JWKS fetch = 3 pending (< 20) at doPost exit:
-    // discarded without a property write.
-    expect(app.properties[`urlfetch_count_${today}`]).toBeUndefined();
-    // Stats reads flush any pending count, however small.
+    // 2 buffered + 1 JWKS fetch = 3 pending at doPost exit: with
+    // flush minimum 1 they are recorded.
+    expect(app.properties[`urlfetch_count_${today}`]).toBe('3');
     app.context.fetchThreadMetadataEach(['thread-c']);
     const stats = app.post({ action: 'urlfetch_stats', sessionToken: login.sessionToken });
-    expect(stats).toEqual({ ok: true, counts: { [today]: 1 } });
+    expect(stats).toEqual({ ok: true, counts: { [today]: 4 } });
 
     // 20 or more pending at exit are flushed (and old days pruned).
     const busy = fixture({
