@@ -79,7 +79,10 @@ let urlFetchPendingTotal_ = 0;
 let urlFetchPendingSinceMs_ = 0;
 let urlFetchPrunedDate_ = '';
 
-const URLFETCH_FLUSH_MIN_PENDING_ = 20;
+// Flush minimum is 1 (2026-12-28): with a minimum of 20, small
+// executions dropped their counts, so recorded totals could not
+// explain account-wide UrlFetch quota exhaustion (ai-gas #64).
+const URLFETCH_FLUSH_MIN_PENDING_ = 1;
 
 const discardUrlFetchPending_ = () => {
   urlFetchPending_ = {};
